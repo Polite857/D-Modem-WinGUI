@@ -1,0 +1,1485 @@
+diff --git a/core/at.cpp b/core/at.cpp
+--- a/core/at.cpp
++++ b/core/at.cpp
+@@ -573,6 +573,13 @@
+ 		} else {
+ 			switch (upper(*p)) {
+ 			case ';':
++				/* ATX3;AT+MS=V34: Windows' init strings
++				   often join commands with semicolons; one
++				   before AT starts the next command there */
++				if (starts_nocase(p + 1, "AT")) {
++					p += 3;
++					len = 0;
++				}
+ 				break;
+ 			case '!':
+ 				ret = at_bang(p, &len);
+@@ -1134,13 +1141,22 @@
+ }
+ 
+ /* the DTMF digits of number as +VTS elements: S11 ms each, S11 ms
+-   apart */
++   apart; ',' is S8's pause (2 s), a silent tone the engine plays as
++   [0,0,d] does (the same comma of the call progress pump's dial) */
+ std::vector<Modem::VoiceTone> Modem::dtmf_tones(const char *number)
+ {
+ 	std::vector<VoiceTone> tones;
+ 	u16 d = sregs_[SREG_DTMF_DURATION] / 10;
+ 
+ 	for (const char *p = number; *p; p++) {
++		if (*p == ',') {
++			s16 s8 = sregs_[SREG_DIAL_PAUSE_TIME];
++			u32 ms = static_cast<u32>(s8 > 0 ? s8 : 2) * 100;
++			tones.push_back({ 0, 0, 0,
++					  static_cast<u16>(ms > 65535 ? 65535 : ms),
++					  false });
++			continue;
++		}
+ 		if (!dtmf_digit(*p))
+ 			continue;
+ 		if (!tones.empty())
+@@ -1496,8 +1512,22 @@
+ 				if (e != q)
+ 					max = v;
+ 				q = e;
+-				if (*q == ',')
+-					q++;
++				/* V.250's <min_rx_rate>,<max_rx_rate>:
++				   one range of rates here, so only checked */
++				if (*q == ',') {
++					v = number(++q, &e);
++					if (e != q && v &&
++					    v < MODEM_MIN_RATE)
++						return -1;
++					q = e;
++					if (*q == ',') {
++						v = number(++q, &e);
++						if (e != q && v &&
++						    v > MODEM_MAX_RATE)
++							return -1;
++						q = e;
++					}
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/core/dcore.h b/core/dcore.h
+--- a/core/dcore.h
++++ b/core/dcore.h
+@@ -405,6 +405,11 @@
+ 	u32 tx_rate() const { return tx_rate_; }
+ 	/* (see tx_rate()) */
+ 	u32 rx_rate() const { return rx_rate_; }
++	/* the modulation the call uses, as CONNECT and ATI11 name it */
++	const char *modulation_name() const { return dp_name(stats_.dp); }
++	/* the call's error correction and compression, as ATI11 names them */
++	const char *error_control_name() const { return protocol_name(); }
++	const char *data_compression_name() const { return compression_name(); }
+ 	/* DTE data the remote does not have yet (with V.42: not
+ 	   acknowledged) */
+ 	bool tx_pending() const;
+diff --git a/frontend/dmodemd/CMakeLists.txt b/frontend/dmodemd/CMakeLists.txt
+--- a/frontend/dmodemd/CMakeLists.txt
++++ b/frontend/dmodemd/CMakeLists.txt
+@@ -61,6 +61,10 @@
+ 		# system's timer at 1 ms, winmm)
+ 		add_executable(dmodemd main_windows.cpp)
+ 		target_link_libraries(dmodemd PRIVATE dmodem_sip winmm)
++		# MinGW/ld does not extract an archive member for a weak undefined
++		# reference: force the T.30/Class 2 fax object (FAX2_create) in, or
++		# DCORE_HAS(FAX2_create) is false at run time and +FCLASS has no 2.
++		target_link_options(dmodemd PRIVATE -Wl,-u,FAX2_create)
+ 		install(TARGETS dmodemd RUNTIME
+ 			DESTINATION ${CMAKE_INSTALL_BINDIR})
+ 	else()
+diff --git a/frontend/dmodemd/options.cpp b/frontend/dmodemd/options.cpp
+--- a/frontend/dmodemd/options.cpp
++++ b/frontend/dmodemd/options.cpp
+@@ -148,8 +148,9 @@
+ #endif
+ #ifdef _WIN32
+ 	{ 0, "com", Takes::Text, true,
+-	  "the DTE a COM port (COM5: one end of a com0com pair)", "none",
+-	  false },
++	  "the DTE a COM port, and the rate it runs at (COM5: one end of a "
++	  "com0com pair; COM5,9600: a real port at 9600, 115200 unless "
++	  "given)", "none", false },
+ 	{ 0, "pipe", Takes::Text, true,
+ 	  "the DTE a named pipe dmodemd makes (\\\\.\\pipe\\<name>, or "
+ 	  "<name>)", "none", false },
+diff --git a/frontend/dmodemd/portable.h b/frontend/dmodemd/portable.h
+--- a/frontend/dmodemd/portable.h
++++ b/frontend/dmodemd/portable.h
+@@ -32,6 +32,7 @@
+ 
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
++#include <ws2ipdef.h>
+ #include <windows.h>
+ 
+ namespace dmd {
+diff --git a/frontend/dmodemd/sip.cpp b/frontend/dmodemd/sip.cpp
+--- a/frontend/dmodemd/sip.cpp
++++ b/frontend/dmodemd/sip.cpp
+@@ -63,6 +63,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cmath>
+ #include <ctime>
+ #include <cwchar>
+ 
+@@ -72,6 +73,7 @@
+ #include <unistd.h>
+ #ifndef _WIN32
+ #include <arpa/inet.h>
++#include <netdb.h>
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #endif
+@@ -173,10 +175,19 @@
+ const u16 EV_FLASH = 16;
+ const u32 EV_MAX = 65535;
+ const s16 EV_ENDS = 3;
++/* a DTMF digit after a dial string's comma: its tone (ms) and the gap
++   after it before the next (ms); the pauses are the dial string's */
++const u16 DTMF_MS = 100;
++const u16 DTMF_GAP_MS = 100;
+ 
+ /* start()'s copy of the configuration */
+ Config cfg_;
+-std::string user_, password_, domain_, dns_;
++std::string user_, password_, domain_, dns_, proxy_;
++/* the outbound proxy's route set ($SIP_PROXY), "<sip:host:port;lr>";
++   none (routec_ 0) when unset */
++std::string route_;
++const char *routev_[1] = { nullptr };
++u32 routec_ = 0;
+ 
+ /* no account (sip.h's Config::user): no registration, From anonymous,
+    only URIs dialled */
+@@ -187,6 +198,16 @@
+ s32 log_level = 4;
+ 
+ dmd::LineRecorder rec;
++/* the control panel's speaker monitor ($DMODEM_MONITOR_PORT): the
++   call's two directions in UDP datagrams to 127.0.0.1 there; -1 when
++   the variable is not set (the installer always sets it) */
++int monitor_fd = -1;
++struct sockaddr_in monitor_addr = {};
++u32 monitor_seq = 0;
++/* the local DTMF cue mixed only into the monitor's right channel (phase
++   running samples within one event; reset when the digit changes) */
++u32 monitor_dtmf_sample = 0;
++int monitor_dtmf_code = -1;
+ int ctl[2] = { -1, -1 };        /* our lines: written to [0] */
+ /* the current call's format: 1 PCMU, 2 PCMA, 3 CLEARMODE (its octets
+    taken as A-law samples, which give each one back), 0 not known yet */
+@@ -252,6 +273,84 @@
+ 		tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000, buf.data());
+ }
+ 
++#ifdef _WIN32
++/*
++ *    The network path the installer's network policy chose.
++ *
++ *    $DMODEM_NET_IFINDEX: the interface index whose path dmodemd may use.
++ *    Outbound UDP sockets (RTP, UDPTL, SPRT) are bound to it with
++ *    IP_UNICAST_IF (IPv4, network byte order) / IPV6_UNICAST_IF (IPv6,
++ *    host byte order), so a change of the default route (a PPP/dial-up
++ *    connection) does not move the media away from the chosen interface.
++ *
++ *    $DMODEM_NET_ADDRS: the local addresses of that interface, comma
++ *    separated.  Only SIP transports on these addresses (and on loopback
++ *    for a local test) are added: the SIP sockets stay on the chosen
++ *    interface even while other interfaces have a lower route metric.
++ *
++ *    Both unset: the unchanged behaviour - every interface is used.
++ */
++bool net_is_bound()
++{
++	const char *s = getenv("DMODEM_NET_IFINDEX");
++	return s && *s;
++}
++
++u32 net_ifindex()
++{
++	const char *s = getenv("DMODEM_NET_IFINDEX");
++	return s && *s ? static_cast<u32>(strtoul(s, nullptr, 10)) : 0;
++}
++
++bool net_addr_allowed(const struct sa *a)
++{
++	if (!net_is_bound())
++		return true;
++	if (sa_is_loopback(a))
++		return true;
++	const char *list = getenv("DMODEM_NET_ADDRS");
++	if (!list || !*list)
++		return true;
++	const char *p = list;
++	while (*p) {
++		const char *e = strchr(p, ',');
++		std::string t(p, e ? static_cast<size_t>(e - p) : strlen(p));
++		struct sa x;
++		if (sa_set_str(&x, t.c_str(), 0) == 0 &&
++		    sa_af(&x) == sa_af(a) && sa_cmp(&x, a, SA_ADDR))
++			return true;
++		if (!e)
++			break;
++		p = e + 1;
++	}
++	return false;
++}
++
++/* the named interface for the outgoing datagrams of this socket (IPv4
++   takes the index in network byte order, IPv6 in host byte order) */
++void net_bind_socket(int fd, int af)
++{
++	u32 idx = net_ifindex();
++	if (!idx)
++		return;
++	if (af == AF_INET) {
++		u32 v = htonl(idx);
++		if (setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF,
++			       reinterpret_cast<const char *>(&v),
++			       sizeof(v)) != 0)
++			say(1, "network binding: IP_UNICAST_IF %u: %s", idx,
++			    strerror(errno));
++	} else if (af == AF_INET6) {
++		u32 v = idx;
++		if (setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_IF,
++			       reinterpret_cast<const char *>(&v),
++			       sizeof(v)) != 0)
++			say(1, "network binding: IPV6_UNICAST_IF %u: %s", idx,
++			    strerror(errno));
++	}
++}
++#endif
++
+ /* p as a string ("" if it has none) */
+ std::string str(const struct pl &p)
+ {
+@@ -284,6 +383,22 @@
+ 	return ip + ":" + std::to_string(sa_port(a));
+ }
+ 
++/* host's IPv4 address into buf (its A records, not its AAAA ones: a
++   host of both is reached over IPv4 first); false if it has none */
++bool v4_of(const std::string &host, char *buf, size_t len)
++{
++	struct hostent *he = gethostbyname(host.c_str());
++	const unsigned char *a;
++	int n;
++
++	if (!he || he->h_addrtype != AF_INET || !he->h_length ||
++	    !he->h_addr_list || !he->h_addr_list[0])
++		return false;
++	a = reinterpret_cast<const unsigned char *>(he->h_addr_list[0]);
++	n = snprintf(buf, len, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
++	return n > 0 && static_cast<size_t>(n) < len;
++}
++
+ /* n bytes from fd into buf, in as many reads as it takes; false if it
+    fails or ends before */
+ bool read_all(int fd, void *buf, size_t n)
+@@ -346,6 +461,9 @@
+ 
+ 		if (fd < 0)
+ 			continue;
++#ifdef _WIN32
++		net_bind_socket(fd, af);
++#endif
+ 		a.ss_family = static_cast<decltype(a.ss_family)>(af);
+ 		if ((af == AF_INET6 &&
+ 		     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+@@ -408,7 +526,74 @@
+ 	return false;
+ }
+ 
++/* a frame of the call's audio to the control panel's speaker monitor:
++   "DMON", a frame number (32 bits, little endian), then 160 samples of
++   the far end's audio (left) and of the modem's (right), 16 bits little
++   endian, 8000 Hz: 20 ms in 648 octets.  No monitoring port set: none. */
++/* dtmf_code (0-15) while an RFC 4733 DTMF event from us is on: its
++   key tone is mixed into the right channel (D-Modem's) only.  The RTP
++   audio still goes out-of-band and is not changed: the operator's IVR
++   gets RFC 4733 events, the user hears the key press on the monitor. */
++void monitor_send(const s16 *in, const s16 *out, int dtmf_code)
++{
++	u8 b[8 + SAMPLES * 4];
++	static const double low[4] = { 697, 770, 852, 941 };
++	static const double high[4] = { 1209, 1336, 1477, 1633 };
++	static const u8 row[16] = {
++		3, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 0, 1, 2, 3
++	};
++	static const u8 col[16] = {
++		1, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 2, 3, 3, 3, 3
++	};
++	const double pi = 3.14159265358979323846;
++	const bool cue = dtmf_code >= 0 && dtmf_code < 16;
+ 
++	if (monitor_fd < 0)
++		return;
++	if (!cue) {
++		monitor_dtmf_code = -1;
++		monitor_dtmf_sample = 0;
++	} else if (monitor_dtmf_code != dtmf_code) {
++		monitor_dtmf_code = dtmf_code;
++		monitor_dtmf_sample = 0;
++	}
++	memcpy(b, "DMON", 4);
++	b[4] = static_cast<u8>(monitor_seq);
++	b[5] = static_cast<u8>(monitor_seq >> 8);
++	b[6] = static_cast<u8>(monitor_seq >> 16);
++	b[7] = static_cast<u8>(monitor_seq >> 24);
++	monitor_seq++;
++	for (u16 i = 0; i < SAMPLES; i++) {
++		u16 rx = static_cast<u16>(in[i]);
++		s16 tx = out[i];
++		if (cue) {
++			/* two tones, 3.5k each (peak 7k): audible but leaves
++			   the modem's own samples room below clipping */
++			const double t = static_cast<double>(
++				monitor_dtmf_sample + i) / RATE;
++			const double s = 3500.0 * (sin(2 * pi *
++				low[row[dtmf_code]] * t) + sin(2 * pi *
++				high[col[dtmf_code]] * t));
++			const long v = static_cast<long>(llround(
++				static_cast<double>(tx) + s));
++			tx = static_cast<s16>(v < -32768 ? -32768 :
++				v > 32767 ? 32767 : v);
++		}
++		const u16 txu = static_cast<u16>(tx);
++		b[8 + i * 4] = static_cast<u8>(rx);
++		b[8 + i * 4 + 1] = static_cast<u8>(rx >> 8);
++		b[8 + i * 4 + 2] = static_cast<u8>(txu);
++		b[8 + i * 4 + 3] = static_cast<u8>(txu >> 8);
++	}
++	if (cue) monitor_dtmf_sample += SAMPLES;
++	/* (a control panel that has gone is of no account) */
++	(void)sendto(monitor_fd, reinterpret_cast<const char *>(b),
++		     static_cast<int>(sizeof(b)), 0,
++		     reinterpret_cast<const struct sockaddr *>(&monitor_addr),
++		     sizeof(monitor_addr));
++}
++
++
+ /*
+  *    SDP
+  */
+@@ -1418,8 +1603,20 @@
+ 		red_ = red;
+ 		red_level_ = std::min(level, RED_MAX);
+ 		send_ = send;
++		event_send_ = send;
+ 	}
+ 
++	/* a sendonly answer/early media: it says it takes no audio of ours, so
++	   send_rtp() stays muted. RFC 4733 DTMF events may still go out: a
++	   carrier's INoV gateway often marks the early media that carries its
++	   IVR prompts sendonly, yet still listens for the telephone-events.
++	   Only events are let out here, never the modem's audio. */
++	void allow_dtmf_events()
++	{
++		std::lock_guard<std::mutex> lk(mu_);
++		event_send_ = true;
++	}
++
+ 	/* the call's SRTP from now on (NULL: plain RTP) */
+ 	void keys(std::shared_ptr<Srtp> k)
+ 	{
+@@ -1449,6 +1646,16 @@
+ 		sse_ = sse;
+ 	}
+ 
++	/* a DTMF digit to send on the call as an RFC 4733 telephone-event
++	   (0-9, *, #, A-D): queued for the audio thread, which sends one
++	   at a time when no other event is on.  The SIP thread's timers
++	   (on_dtmf()) give the pauses of the dial string's commas */
++	void dtmf(char digit)
++	{
++		std::lock_guard<std::mutex> lk(dtmf_mu_);
++		dtmf_q_.push_back(digit);
++	}
++
+ private:
+ 	int modem_, rtp_, family_;
+ 	u32 serial_;
+@@ -1458,7 +1665,9 @@
+ 
+ 	/* (under mu_) as remote() and active() have it */
+ 	std::mutex mu_;
+-	bool active_ = false, send_ = false;
++	/* send_: our audio may go to the far end.  event_send_: RFC 4733
++	   DTMF events may go out (set for sendonly as well: allow_dtmf_events()) */
++	bool active_ = false, send_ = false, event_send_ = false;
+ 	struct sockaddr_storage peer_ = {};
+ 	socklen_t peer_len_ = 0;
+ 	s16 pt_ = 0, law_ = 1, te_ = -1, red_ = -1, red_level_ = 0;
+@@ -1485,14 +1694,20 @@
+ 	u32 red_sent_ = 0;
+ 	std::vector<dmd::red::Block> blocks_;
+ 
+-	/* the hook flash being sent (RFC 4733): its timestamp, length and
+-	   duration so far (samples), its last packet's copies sent (0 while
+-	   it lasts), whether one is on */
++	/* the RFC 4733 telephone-event being sent: its code (EV_FLASH, or
++	   a DTMF digit's 0-15), timestamp, length and duration so far
++	   (samples), its last packet's copies sent (0 while it lasts),
++	   whether one is on */
+ 	u32 ev_ts_ = 0;
+ 	u32 ev_len_ = 0, ev_dur_ = 0;
+ 	s16 ev_ends_ = 0;
+ 	bool ev_on_ = false, ev_first_ = false;
++	u8 ev_code_ = EV_FLASH;
+ 
++	/* DTMF digits the SIP thread has queued (dtmf()), under dtmf_mu_ */
++	std::mutex dtmf_mu_;
++	std::vector<char> dtmf_q_;
++
+ 	/* the far end's telephone-events, played into the modem's audio
+ 	   as the tones they stand for (rtp_events.h) */
+ 	dmd::EventPlayer rx_events_;
+@@ -1731,10 +1946,10 @@
+ 			past_.erase(past_.begin());
+ 	}
+ 
+-	/* the hook flash's packet in payload type te to peer (RFC 4733:
+-	   event 16, its duration so far, the end bit on its last; the
+-	   marker on its first) */
+-	void send_flash(s16 te, const struct sockaddr_storage &peer,
++	/* the telephone-event being sent's packet in payload type te to
++	   peer (RFC 4733: its code ev_code_, duration so far, the end bit
++	   on its last; the marker on its first) */
++	void send_event(s16 te, const struct sockaddr_storage &peer,
+ 			socklen_t len)
+ 	{
+ 		u8 p[12 + 4 + Srtp::TAG_MAX];
+@@ -1742,7 +1957,7 @@
+ 
+ 		header(p, te, ev_first_, ev_ts_);
+ 		ev_first_ = false;
+-		p[12] = EV_FLASH;
++		p[12] = ev_code_;
+ 		p[13] = end ? 0x80 : 0;
+ 		p[14] = static_cast<u8>(ev_dur_ >> 8);
+ 		p[15] = static_cast<u8>(ev_dur_);
+@@ -1768,6 +1983,7 @@
+ 				    "the far end has no audio of ours");
+ 			} else {
+ 				ev_on_ = true;
++				ev_code_ = EV_FLASH;
+ 				ev_ts_ = ts_;
+ 				ev_len_ = std::min(ms * (RATE / 1000), EV_MAX);
+ 				ev_dur_ = 0;
+@@ -1786,15 +2002,58 @@
+ 			ev_dur_ = std::min(ev_dur_ + SAMPLES, ev_len_);
+ 			if (ev_dur_ >= ev_len_)
+ 				ev_ends_ = 1;
+-			send_flash(te, peer, len);
++			send_event(te, peer, len);
+ 			return true;
+ 		}
+-		send_flash(te, peer, len);
++		send_event(te, peer, len);
+ 		if (++ev_ends_ >= EV_ENDS)
+ 			ev_on_ = false;
+ 		return false;
+ 	}
+ 
++	/* a DTMF digit queued (dtmf()) as its RFC 4733 event (0-15): when
++	   no event is on, started here and its first packet sent (the
++	   rest go as flash()'s do); true while the audio is not to go.
++	   With no telephone-event at the far end (or no audio of ours)
++	   the digits cannot go: said once, the queue dropped */
++	bool dtmf(s16 te, bool send, const struct sockaddr_storage &peer,
++		  socklen_t len)
++	{
++		char d;
++		int code;
++
++		if (ev_on_)
++			return false;
++		{
++			std::lock_guard<std::mutex> lk(dtmf_mu_);
++			if (dtmf_q_.empty())
++				return false;
++			d = dtmf_q_.front();
++			dtmf_q_.erase(dtmf_q_.begin());
++		}
++		code = dtmf_event(d);
++		if (code < 0)
++			return false;
++		if (te < 0 || !send) {
++			say(3, "call %" PRIu32 ": DTMF %c not sent (%s)",
++			    serial_, d, te < 0 ? "no telephone-event" :
++					       "no audio of ours to the far end");
++			std::lock_guard<std::mutex> lk(dtmf_mu_);
++			dtmf_q_.clear();
++			return false;
++		}
++		ev_on_ = true;
++		ev_code_ = static_cast<u8>(code);
++		ev_ts_ = ts_;
++		ev_len_ = DTMF_MS * (RATE / 1000);
++		ev_dur_ = 0;
++		ev_ends_ = 0;
++		ev_first_ = true;
++		say(3, "call %" PRIu32 ": DTMF '%c' (RFC 4733 event %d)",
++		    serial_, d, code);
++		return flash(te, send, peer, len);
++	}
++
+ 	/* this frame's part of the modem relay: our SSEs (each three
+ 	   times, a frame apart), the answerer's ANSam as events while it
+ 	   lasts and the copies of its last after it (in te, the far end's
+@@ -1880,7 +2139,7 @@
+ 			struct sockaddr_storage peer;
+ 			socklen_t len;
+ 			s16 in[SAMPLES], out[SAMPLES];
+-			bool on, send;
++			bool on, send, events;
+ 			s16 pt, law, te, sse, red, level;
+ 
+ 			next.tv_nsec += TICK_NS;
+@@ -1899,6 +2158,7 @@
+ 				std::lock_guard<std::mutex> lk(mu_);
+ 				on = active_;
+ 				send = send_ && peer_len_;
++				events = event_send_ && peer_len_;
+ 				peer = peer_;
+ 				len = peer_len_;
+ 				pt = pt_;
+@@ -1944,9 +2204,14 @@
+ 				break;
+ 			}
+ 			rec.tx(out, FRAME);
++			monitor_send(in, out, ev_on_ && ev_code_ < 16 ?
++				     static_cast<int>(ev_code_) : -1);
+ 			bool quiet = rl_ && relay_frame(sse, te, send, peer,
+ 							 len);
+-			if (!flash(te, send, peer, len) && send && !quiet)
++			bool event = flash(te, events, peer, len);
++			if (!event)
++				event = dtmf(te, events, peer, len);
++			if (!event && send && !quiet)
+ 				send_rtp(out, pt, law, red, level, peer,
+ 					 len);
+ 			ts_ += SAMPLES;
+@@ -1973,6 +2238,15 @@
+ 					   the SIP message that has them */
+ 	std::string tell;
+ 
++	/* a dial string's comma or hyphen and what follows it: DTMF
++	   digits sent as RFC 4733 events after the call is answered (or
++	   after its 183 early media, a hyphen's), each after its pause
++	   (on_dtmf()); dtmf_at the next one */
++	struct tmr dtmf_tmr;
++	std::vector<DialDtmf> dtmf_after;
++	size_t dtmf_at = 0;
++	bool dtmf_started = false;
++
+ 	std::unique_ptr<Media> media;   /* from dial or answer on */
+ 	int rtp = -1;
+ 	s32 rtp_port = 0;
+@@ -2013,6 +2287,7 @@
+ 		tmr_init(&ring_tmr);
+ 		tmr_init(&poll_tmr);
+ 		tmr_init(&tell_tmr);
++		tmr_init(&dtmf_tmr);
+ 		sdp_id = std::to_string(rand_u32());
+ 		rand_bytes(key, sizeof(key));
+ 	}
+@@ -2022,6 +2297,7 @@
+ 		tmr_cancel(&ring_tmr);
+ 		tmr_cancel(&poll_tmr);
+ 		tmr_cancel(&tell_tmr);
++		tmr_cancel(&dtmf_tmr);
+ 	}
+ 	Call(const Call &) = delete;
+ 	Call &operator=(const Call &) = delete;
+@@ -2328,6 +2604,7 @@
+ 	tmr_cancel(&c->ring_tmr);
+ 	tmr_cancel(&c->poll_tmr);
+ 	tmr_cancel(&c->tell_tmr);
++	tmr_cancel(&c->dtmf_tmr);
+ 	std::shared_ptr<Relay> r;
+ 	{
+ 		std::lock_guard<std::mutex> lk(mu);
+@@ -2443,9 +2720,19 @@
+ 			    k.suite->name);
+ 	}
+ 	c->media->keys(srtp);
+-	c->media->remote(a, len, pt, law, te, red, level,
+-			 d != "sendonly" && d != "inactive" &&
+-			 m.addr != "0.0.0.0");
++	const bool send = d != "sendonly" && d != "inactive" &&
++			    m.addr != "0.0.0.0";
++	c->media->remote(a, len, pt, law, te, red, level, send);
++	/* Send DTMF after a sendonly 183 as out-of-band events without
++	   sending any audio.  IVR early media is frequently announced this
++	   way and a hyphen's digits must still reach it. */
++	if (!send && d == "sendonly" && te >= 0 && m.addr != "0.0.0.0") {
++		c->media->allow_dtmf_events();
++		if (!c->dtmf_after.empty())
++			say(3, "call %" PRIu32 ": sendonly %s, DTMF %s", c->serial,
++			    c->confirmed ? "answer" : "early media",
++			    "still sent as RFC 4733 telephone-events");
++	}
+ 	law_ = law;
+ 	te_pt_ = te;
+ 	clear_ = law == 3;
+@@ -2566,6 +2853,9 @@
+ 	return 0;
+ }
+ 
++/* the DTMF digits queued after their pauses (below) */
++void on_dtmf(void *arg);
++
+ /* the far end's answer to our offer: to our T.38 ask its image line on
+    (T.38), or off (the audio to ask for again); else its audio.  An
+    answer without G.711 audio ends a call that is not up yet */
+@@ -2640,6 +2930,20 @@
+ 			c->lines[j] = off;
+ 		}
+ 	}
++	/* a hyphen in the dial string: the DTMF after it is due from the
++	   early media on, its first pause counted from here.  (The answer
++	   without early media: on_estab() starts the digits then.) */
++	if (!c->incoming && msg->scode > 100 && msg->scode < 200 &&
++	    c->audio_up && !c->dtmf_started && !c->dtmf_after.empty() &&
++	    c->dtmf_after[0].early_media) {
++		c->dtmf_started = true;
++		say(3, "call %" PRIu32 ": early media up, %u DTMF digit(s), "
++		    "first after %u ms", c->serial,
++		    static_cast<unsigned>(c->dtmf_after.size()),
++		    c->dtmf_after[0].pause_ms);
++		tmr_start(&c->dtmf_tmr, c->dtmf_after[0].pause_ms,
++			  on_dtmf, c);
++	}
+ 	return 0;
+ }
+ 
+@@ -2652,6 +2956,28 @@
+ 	    str(msg->reason).c_str());
+ }
+ 
++/* the DTMF digits after the dial string's first comma: the next one is
++   queued for the audio thread (Media::dtmf()) after its pause, and
++   the timer for the one after it started (that one's pause and the
++   gap after this digit's tone) */
++void on_dtmf(void *arg)
++{
++	Call *c = static_cast<Call *>(arg);
++
++	if (c != cur)
++		return;
++	if (c->dtmf_at >= c->dtmf_after.size())
++		return;
++	DialDtmf d = c->dtmf_after[c->dtmf_at++];
++
++	if (c->media)
++		c->media->dtmf(d.digit);
++	if (c->dtmf_at < c->dtmf_after.size())
++		tmr_start(&c->dtmf_tmr,
++			  c->dtmf_after[c->dtmf_at].pause_ms + DTMF_GAP_MS,
++			  on_dtmf, c);
++}
++
+ /* the call up (its 2xx, or its ACK): an ANSWERED line for a call we
+    made */
+ void on_estab(const struct sip_msg *, void *arg)
+@@ -2665,6 +2991,20 @@
+ 	say(3, "call %" PRIu32 ": CONFIRMED", c->serial);
+ 	if (!c->incoming)
+ 		ctl_line("ANSWERED\n");
++	/* the dial string's commas: the DTMF after it from now on, the
++	   first after its pauses (2 s a comma); one after a hyphen that
++	   no early media came for is started here too, from the answer */
++	if (!c->incoming && !c->dtmf_started && !c->dtmf_after.empty()) {
++		c->dtmf_started = true;
++		say(3, "call %" PRIu32 ": after answer%s, %u DTMF digit(s), "
++		    "first after %u ms", c->serial,
++		    c->dtmf_after[0].early_media ?
++			    " (no early media)" : "",
++		    static_cast<unsigned>(c->dtmf_after.size()),
++		    c->dtmf_after[0].pause_ms);
++		tmr_start(&c->dtmf_tmr, c->dtmf_after[0].pause_ms,
++			  on_dtmf, c);
++	}
+ }
+ 
+ /* the call over (the far end hung up, or the call failed): CANCEL if
+@@ -2869,7 +3209,15 @@
+    closed) */
+ void do_dial(const std::string &number, int fd)
+ {
+-	std::string uri = dial_uri(number.c_str(), domain_);
++	std::string called = number, head;
++	std::vector<DialDtmf> after;
++	/* a telephone number with commas: the number before the first
++	   comma is the URI's user, the digits after it go as DTMF when
++	   the call answers (on_estab(), on_dtmf()) */
++	if (!dial_is_uri(number.c_str()) &&
++	    dial_split(number.c_str(), head, after))
++		called = head;
++	std::string uri = dial_uri(called.c_str(), domain_);
+ 	bool anon = anonymous_();
+ 	/* (RFC 3323's anonymous From, when there is no account) */
+ 	std::string from = anon ? "sip:anonymous@anonymous.invalid" :
+@@ -2878,7 +3226,7 @@
+ 	/* a URI of its own at another host: the account's credentials
+ 	   kept from it */
+ 	bool foreign = false;
+-	if (!anon && dial_is_uri(number.c_str())) {
++	if (!anon && dial_is_uri(called.c_str())) {
+ 		size_t at = uri.rfind('@');
+ 		std::string host = uri.substr(at == std::string::npos ?
+ 					      uri.find(':') + 1 : at + 1);
+@@ -2914,11 +3262,18 @@
+ 		return;
+ 	}
+ 	c = cur = new Call(++last_serial);
++	c->dtmf_after = std::move(after);
+ 	if (!attach(c, fd)) {
+ 		end_call();
+ 		return;
+ 	}
+ 	say(3, "call %" PRIu32 ": dialling %s", c->serial, uri.c_str());
++	if (!c->dtmf_after.empty())
++		say(3, "call %" PRIu32 ": after %s: %u DTMF digit(s), "
++		    "first after %u ms", c->serial,
++		    c->dtmf_after[0].early_media ? "early media" : "answer",
++		    static_cast<unsigned>(c->dtmf_after.size()),
++		    c->dtmf_after[0].pause_ms);
+ 	{
+ 		bool srv_only = false;
+ 		std::string host = service_host(uri, &srv_only);
+@@ -2929,8 +3284,8 @@
+ 	}
+ 	err = sipsess_connect(&c->sess, sock_, uri.c_str(),
+ 			      anon ? "Anonymous" : nullptr, from.c_str(),
+-			      contact, nullptr, 0,
+-			      "application/sdp", on_auth,
++			      contact, routec_ ? routev_ : nullptr,
++			      routec_, "application/sdp", on_auth,
+ 			      foreign ? reinterpret_cast<void *>(1) : nullptr,
+ 			      false,
+ 			      nullptr, on_desc, on_offer, on_answer,
+@@ -3096,6 +3451,10 @@
+ 
+ 	if (sa_is_linklocal(a))
+ 		return false;
++#ifdef _WIN32
++	if (!net_addr_allowed(a))
++		return false;
++#endif
+ 	sa_cpy(&l, a);
+ 	sa_set_port(&l, static_cast<u16>(cfg_.port));
+ 	for (const struct sa &o : *added)
+@@ -3166,6 +3525,35 @@
+ 	clear_ = false;
+ 	flash_ms_ = 0;
+ 
++	/* the control panel's speaker monitor: the call's audio on the
++	   loopback port $DMODEM_MONITOR_PORT (unset: none) */
++	{
++		const char *mp = getenv("DMODEM_MONITOR_PORT");
++		char *end = nullptr;
++		long port = mp && *mp ? strtol(mp, &end, 10) : 0;
++
++		monitor_fd = -1;
++		monitor_seq = 0;
++		if (port > 0 && port < 65536 && end && !*end) {
++			monitor_fd = dmd::socket_cloexec(AF_INET, SOCK_DGRAM,
++							 0);
++			if (monitor_fd >= 0) {
++				memset(&monitor_addr, 0,
++				       sizeof(monitor_addr));
++				monitor_addr.sin_family = AF_INET;
++				monitor_addr.sin_port = htons(
++					static_cast<u16>(port));
++				monitor_addr.sin_addr.s_addr = htonl(
++					INADDR_LOOPBACK);
++				say(3, "speaker monitor: 127.0.0.1:%ld",
++				    port);
++			} else {
++				say(1, "speaker monitor: a UDP socket: %s",
++				    strerror(errno));
++			}
++		}
++	}
++
+ 	err = libre_init();
+ 	if (err) {
+ 		say(1, "libre: %s", strerror(err));
+@@ -3177,6 +3565,34 @@
+ #endif
+ 	tmr_init(&quit_tmr);
+ 
++	/* the outbound proxy's route set, now that Winsock is up: its
++	   IPv4 address when it has one (a host of both may be no good
++	   over IPv6) */
++	routec_ = 0;
++	routev_[0] = nullptr;
++	route_.clear();
++	if (!proxy_.empty()) {
++		/* (libre wraps it in "<...;lr>", a Route header); its
++		   IPv4 address when it has one, the IPv6 one it may have
++		   too no good to us */
++		std::string host = proxy_, sport = "5060";
++		size_t colon = host.rfind(':');
++		bool v6 = colon != std::string::npos &&
++			host.find(':') != colon;
++		char ip[64] = "";
++
++		if (!v6 && colon != std::string::npos) {
++			sport = host.substr(colon + 1);
++			host = host.substr(0, colon);
++		}
++		if (!v6 && v4_of(host, ip, sizeof(ip)))
++			route_ = "sip:" + std::string(ip) + ":" + sport;
++		else
++			route_ = "sip:" + proxy_;
++		routev_[0] = route_.c_str();
++		routec_ = 1;
++	}
++
+ 	/* names by the system's resolver, SRV and NAPTR by its servers:
+ 	   the configuration's, else resolv.conf's */
+ 	if (!dns_.empty())
+@@ -3199,6 +3615,19 @@
+ 	if (log_level >= 4)
+ 		sip_set_trace_handler(sip_, on_trace);
+ 	net_if_apply(add_transport, &added);
++#ifdef _WIN32
++	if (net_is_bound()) {
++		std::string on;
++		for (const struct sa &x : added) {
++			if (!on.empty())
++				on += ", ";
++			on += addr_of(&x);
++		}
++		say(1, "network path: interface %u (IPv4 %s): SIP only on %s",
++		    net_ifindex(), getenv("DMODEM_NET_ADDRS") ?: "",
++		    on.c_str());
++	}
++#endif
+ 	if (added.empty()) {
+ 		say(1, "no address for SIP on port %" PRId32, cfg_.port);
+ 		return false;
+@@ -3216,6 +3645,9 @@
+ 		say(3, "anonymous: no registration; calls taken at our "
+ 		    "address, port %" PRId32, cfg_.port);
+ 	} else if (cfg_.listen) {
++		if (routec_)
++			say(3, "through the outbound proxy %s",
++			    proxy_.c_str());
+ 		std::string uri = "sip:" + domain_;
+ 		std::string aor = "sip:" + user_ + "@" + domain_;
+ 		std::string host = service_host(uri);
+@@ -3224,7 +3656,8 @@
+ 			    "else SRV, then A/AAAA (RFC 3263)", host.c_str());
+ 		err = sipreg_alloc(&reg_, sip_, uri.c_str(), aor.c_str(),
+ 				   nullptr, aor.c_str(), REG_EXPIRES,
+-				   user_.c_str(), nullptr, 0, 0, on_auth,
++				   user_.c_str(), routec_ ? routev_ : nullptr,
++			   routec_, 0, on_auth,
+ 				   nullptr, false, on_reg, nullptr, nullptr,
+ 				   nullptr);
+ 		if (!err)
+@@ -3253,6 +3686,10 @@
+ 	dnsc_ = static_cast<struct dnsc *>(mem_deref(dnsc_));
+ 	mq_ = static_cast<struct mqueue *>(mem_deref(mq_));
+ 	libre_close();
++	if (monitor_fd >= 0) {
++		dmd::fd_close(monitor_fd);
++		monitor_fd = -1;
++	}
+ }
+ 
+ /* the SIP thread: libre's main loop, until quit() */
+@@ -3394,6 +3831,20 @@
+ 	password_ = cfg.password ? cfg.password : "";
+ 	domain_ = cfg.domain ? cfg.domain : "";
+ 	dns_ = cfg.dns ? cfg.dns : "";
++	/* the outbound proxy ($SIP_PROXY, host[:port]; a "sip:" or a "<>"
++	   around it taken off): the requests are sent to it, its Route
++	   set, their URIs still to the domain, which the far end checks */
++	proxy_ = getenv("SIP_PROXY") ? getenv("SIP_PROXY") : "";
++	while (!proxy_.empty() && (proxy_.front() == '<' ||
++				   proxy_.front() == ' ' ||
++				   proxy_.front() == '\t'))
++		proxy_.erase(0, 1);
++	while (!proxy_.empty() && (proxy_.back() == '>' ||
++				   proxy_.back() == ' ' ||
++				   proxy_.back() == '\t'))
++		proxy_.pop_back();
++	if (proxy_.compare(0, 4, "sip:") == 0)
++		proxy_.erase(0, 4);
+ 	cfg_.dns = nullptr;
+ 	if (cfg.log_level >= 0)
+ 		log_level = cfg.log_level;
+diff --git a/frontend/dmodemd/sip.h b/frontend/dmodemd/sip.h
+--- a/frontend/dmodemd/sip.h
++++ b/frontend/dmodemd/sip.h
+@@ -25,6 +25,7 @@
+ #define __SIP_H__
+ 
+ #include <string>
++#include <vector>
+ 
+ #include "dm_types.h"
+ #include "portable.h"
+@@ -141,6 +142,33 @@
+    dial_user()'s user at the account's domain; "" when it has none (an
+    anonymous user agent, no account: only a URI can be dialled) */
+ std::string dial_uri(const char *dial, const std::string &domain);
++/* V.250's comma in a dial string: a pause of S8's 2 s (the default) */
++const u32 DIAL_COMMA_MS = 2000;
++/* a DTMF digit dialled after a comma or hyphen in a dial string, and
++   the pause before it (ms): each comma or hyphen before the digit is
++   DIAL_COMMA_MS; the digits with no pause character between them are
++   dialled one after the other.  early_media: the pause counts from
++   the 183 early media (the dial string's first separator was a
++   hyphen), not from the answer (a comma) */
++struct DialDtmf {
++	char digit;      /* 0-9, *, #, A-D */
++	u32 pause_ms;
++	bool early_media = false;
++};
++/* the RFC 4733 event number of DTMF digit c (0-9, *, #, A-D), -1 if
++   c is not one (sip_dial.cpp) */
++int dtmf_event(char c);
++/* split the telephone-number dial string dial at its first comma or
++   hyphen: head is the number to dial (dial_uri()'s dial, the separator
++   and what follows gone), after the DTMF digits after it, each with the
++   pause before it (a comma or hyphen is DIAL_COMMA_MS).  The digits'
++   early_media is true when the first separator was a hyphen: their
++   pauses are then counted from the 183 early media, not from the
++   answer.  False (head = dial, after empty) when dial has neither
++   separator, or is a SIP URI or a name: it is dialled as it is
++   (sip_dial.cpp) */
++bool dial_split(const char *dial, std::string &head,
++		std::vector<DialDtmf> &after);
+ /* the host of SIP URI uri that DNS's NAPTR and SRV records find (RFC
+    3263: a name with no port, no maddr; transport= leaves SRV alone, said
+    in *srv_only), "" for one that needs none (an address, or a port)
+diff --git a/frontend/dmodemd/sip_dial.cpp b/frontend/dmodemd/sip_dial.cpp
+--- a/frontend/dmodemd/sip_dial.cpp
++++ b/frontend/dmodemd/sip_dial.cpp
+@@ -37,6 +37,62 @@
+ }
+ 
+ /* see sip.h */
++int dtmf_event(char c)
++{
++	if (c >= '0' && c <= '9')
++		return c - '0';
++	switch (c) {
++	case '*': return 10;
++	case '#': return 11;
++	case 'A': case 'a': return 12;
++	case 'B': case 'b': return 13;
++	case 'C': case 'c': return 14;
++	case 'D': case 'd': return 15;
++	default: return -1;
++	}
++}
++
++/* see sip.h */
++bool dial_split(const char *dial, std::string &head,
++		std::vector<DialDtmf> &after)
++{
++	static const char dialed[] = "0123456789*#+ABCDabcd";
++	static const char other[] = "TtPpWw,@!; -().";
++	u32 pause = 0;
++	const char *start;
++	bool early;
++
++	head = dial ? dial : "";
++	after.clear();
++	if (!dial)
++		return false;
++	/* the first pause character: a comma after the answer, a hyphen
++	   after the 183 early media (the pause before the first digit
++	   counts from there) */
++	start = strpbrk(dial, ",-");
++	if (!start)
++		return false;
++	/* a name (or a SIP URI) is dialled as it is */
++	for (const char *p = dial; *p; p++)
++		if (!strchr(dialed, *p) && !strchr(other, *p))
++			return false;
++	early = *start == '-';
++	head.assign(dial, start - dial);
++	for (const char *p = start; *p; p++) {
++		int code = dtmf_event(*p);
++		if (*p == ',' || *p == '-') {
++			pause += DIAL_COMMA_MS;
++		} else if (code >= 0) {
++			after.push_back({ static_cast<char>(std::toupper(
++					 static_cast<unsigned char>(*p))), pause,
++					  early });
++			pause = 0;
++		}
++	}
++	return true;
++}
++
++/* see sip.h */
+ bool dial_is_uri(const char *dial)
+ {
+ 	if (!dial)
+diff --git a/frontend/dmodemd/sip_modem.cpp b/frontend/dmodemd/sip_modem.cpp
+--- a/frontend/dmodemd/sip_modem.cpp
++++ b/frontend/dmodemd/sip_modem.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <chrono>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -707,19 +708,108 @@
+ 	line_->speaker_to = std::move(s);
+ }
+ 
++/* the name of a link state as the control panel's status file has it */
++static const char *link_state_name(dcore::LinkState link)
++{
++	switch (link) {
++	case dcore::LinkState::Idle: return "idle";
++	case dcore::LinkState::Connecting: return "connecting";
++	case dcore::LinkState::Online: return "online";
++	case dcore::LinkState::HangingUp: return "hangingup";
++	}
++	return "unknown";
++}
++
++/* a JSON string literal with the five characters all escaped */
++static std::string json_str(const char *s)
++{
++	std::string o;
++	if (!s)
++		return o;
++	for (; *s; ++s) {
++		unsigned char c = static_cast<unsigned char>(*s);
++		if (c == '"' || c == '\\') {
++			o += '\\';
++			o += static_cast<char>(c);
++		} else if (c < 0x20) {
++			char b[8];
++			snprintf(b, sizeof(b), "\\u%04x", c);
++			o += b;
++		} else {
++			o += static_cast<char>(c);
++		}
++	}
++	return o;
++}
++
++/*
++ *    Write the connection statistics for the control panel to the file
++ *    named by $DMODEM_STATUS_FILE.  These are the modem core's own live
++ *    figures (the ones dmodem_status() and ATI11 report): link state,
++ *    modem rates in bit/s and the modulation/protocol of the connection.
++ *    No file variable: nothing is written.  Called from report() in the
++ *    serve loop, at most every 500 ms and at once when a figure changes.
++ */
++static void write_live_status(const SipModem::Status &s,
++			      const dcore::Modem &m)
++{
++	const char *file = getenv("DMODEM_STATUS_FILE");
++	if (!file || !*file)
++		return;
++	/* the throttle compares the body WITHOUT the timestamp: with "ts" in
++	   it the text changes on every call and the file is rewritten every
++	   serve-loop turn (report() runs on each of them), not 500 ms */
++	static std::chrono::steady_clock::time_point last{};
++	static std::string last_body;
++	char body[1024];
++	const bool online = s.link == dcore::LinkState::Online;
++	snprintf(body, sizeof(body),
++		 "\"schema\":1,\"link\":\"%s\","
++		 "\"offhook\":%s,\"txRate\":%u,\"rxRate\":%u,"
++		 "\"modulation\":\"%s\",\"protocol\":\"%s\","
++		 "\"compression\":\"%s\",\"fax\":%s",
++		 link_state_name(s.link), s.offhook ? "true" : "false",
++		 online ? s.tx_rate : 0u, online ? s.rx_rate : 0u,
++		 online ? json_str(m.modulation_name()).c_str() : "",
++		 json_str(m.error_control_name()).c_str(),
++		 json_str(m.data_compression_name()).c_str(),
++		 m.mode() == MODEM_MODE_FAX ? "true" : "false");
++	auto now = std::chrono::steady_clock::now();
++	if (last_body == body &&
++	    now - last < std::chrono::milliseconds(500))
++		return;
++	last = now;
++	last_body = body;
++	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++		std::chrono::system_clock::now().time_since_epoch()).count();
++	char text[1100];
++	int n = snprintf(text, sizeof(text), "{\"ts\":%lld,%s}\n",
++			 static_cast<long long>(ms), body);
++	if (n <= 0)
++		return;
++	size_t len = static_cast<size_t>(n) < sizeof(text) ?
++		static_cast<size_t>(n) : sizeof(text) - 1;
++	FILE *f = fopen(file, "wb");
++	if (f) {
++		fwrite(text, 1, len, f);
++		fclose(f);
++	}
++}
++
+ /* the status to status_fn_ if it changed */
+ void SipModem::report()
+ {
+ 	Status s;
+ 
+-	if (!status_fn_)
+-		return;
+ 	s.link = m_->link_state();
+ 	s.offhook = m_->started();
+ 	if (s.link == dcore::LinkState::Online) {
+ 		s.tx_rate = m_->tx_rate();
+ 		s.rx_rate = m_->rx_rate();
+ 	}
++	write_live_status(s, *m_);
++	if (!status_fn_)
++		return;
+ 	if (s != status_) {
+ 		status_ = s;
+ 		status_fn_(s);
+diff --git a/frontend/dmodemd/test/sip_dial_test.cpp b/frontend/dmodemd/test/sip_dial_test.cpp
+--- a/frontend/dmodemd/test/sip_dial_test.cpp
++++ b/frontend/dmodemd/test/sip_dial_test.cpp
+@@ -39,6 +39,139 @@
+ 	EXPECT_EQ(sip::dial_user("bbs-1"), "bbs-1");
+ }
+ 
++/* V.250's comma after a telephone number: the head is the SIP user the
++   call is dialled to (dial_uri()), the rest the DTMF digits to send
++   after it answers, with the pause before each: 2 s a comma */
++TEST(DialSplit, Commas)
++{
++	std::string head;
++	std::vector<sip::DialDtmf> after;
++
++	/* the reported case: 07623453409, seven commas (14 s), then 0 */
++	ASSERT_TRUE(sip::dial_split("07623453409,,,,,,,0", head, after));
++	EXPECT_EQ(head, "07623453409");
++	ASSERT_EQ(after.size(), 1u);
++	EXPECT_EQ(after[0].digit, '0');
++	EXPECT_EQ(after[0].pause_ms, 14000u);
++	EXPECT_FALSE(after[0].early_media);
++	EXPECT_EQ(sip::dial_uri(head.c_str(), "pbx.example"),
++		  "sip:07623453409@pbx.example");
++
++	/* two digits with no comma between them: no pause for the 5 */
++	ASSERT_TRUE(sip::dial_split("123,45", head, after));
++	EXPECT_EQ(head, "123");
++	ASSERT_EQ(after.size(), 2u);
++	EXPECT_EQ(after[0].digit, '4');
++	EXPECT_EQ(after[0].pause_ms, 2000u);
++	EXPECT_EQ(after[1].digit, '5');
++	EXPECT_EQ(after[1].pause_ms, 0u);
++
++	/* the modifiers and formatting gone; * # A-D after a comma too */
++	ASSERT_TRUE(sip::dial_split("T9,,T555.1000;,7*#a", head, after));
++	EXPECT_EQ(head, "T9");
++	EXPECT_EQ(sip::dial_uri(head.c_str(), "pbx.example"),
++		  "sip:9@pbx.example");
++	ASSERT_EQ(after.size(), 11u);
++	EXPECT_EQ(after[0].digit, '5');
++	EXPECT_EQ(after[0].pause_ms, 4000u);
++	EXPECT_EQ(after[1].pause_ms, 0u);
++	EXPECT_EQ(after[10].pause_ms, 0u);
++	EXPECT_EQ(after[7].digit, '7');
++	EXPECT_EQ(after[7].pause_ms, 2000u);
++	EXPECT_EQ(after[8].digit, '*');
++	EXPECT_EQ(after[9].digit, '#');
++	EXPECT_EQ(after[10].digit, 'A');
++
++	/* a comma with no digit after it is nothing to send */
++	ASSERT_TRUE(sip::dial_split("123,,", head, after));
++	EXPECT_EQ(head, "123");
++	EXPECT_TRUE(after.empty());
++
++	/* no comma, a URI, a name: dialled as before */
++	EXPECT_FALSE(sip::dial_split("5551000", head, after));
++	EXPECT_EQ(head, "5551000");
++	EXPECT_TRUE(after.empty());
++	EXPECT_FALSE(sip::dial_split("sip:alice@example.com,0", head, after));
++	EXPECT_FALSE(sip::dial_split("alice,bob", head, after));
++	EXPECT_EQ(head, "alice,bob");
++	EXPECT_TRUE(after.empty());
++	EXPECT_FALSE(sip::dial_split(nullptr, head, after));
++	EXPECT_EQ(head, "");
++}
++
++/* a hyphen after the number: the DTMF after it waits for the 183
++   early media (the first pause from there), 2 s a hyphen; a comma
++   still counts from the answer (after it is up) */
++TEST(DialSplit, EarlyMedia)
++{
++	std::string head;
++	std::vector<sip::DialDtmf> after;
++
++	/* the reported case: 07623453409-0, early media + 2 s, then 0 */
++	ASSERT_TRUE(sip::dial_split("07623453409-0", head, after));
++	EXPECT_EQ(head, "07623453409");
++	ASSERT_EQ(after.size(), 1u);
++	EXPECT_EQ(after[0].digit, '0');
++	EXPECT_EQ(after[0].pause_ms, 2000u);
++	EXPECT_TRUE(after[0].early_media);
++	EXPECT_EQ(sip::dial_uri(head.c_str(), "pbx.example"),
++		  "sip:07623453409@pbx.example");
++
++	/* the three-digit extension: the INVITE user stays the base number
++	   and 7, 0, 3 go out as separate DTMF digits (never 07623453409703) */
++	ASSERT_TRUE(sip::dial_split("07623453409-703", head, after));
++	EXPECT_EQ(head, "07623453409");
++	ASSERT_EQ(after.size(), 3u);
++	EXPECT_EQ(after[0].digit, '7');
++	EXPECT_EQ(after[1].digit, '0');
++	EXPECT_EQ(after[2].digit, '3');
++	EXPECT_EQ(after[0].pause_ms, 2000u);
++	EXPECT_EQ(after[1].pause_ms, 0u);
++	EXPECT_EQ(after[2].pause_ms, 0u);
++	EXPECT_TRUE(after[0].early_media);
++	EXPECT_TRUE(after[1].early_media);
++	EXPECT_TRUE(after[2].early_media);
++	EXPECT_EQ(sip::dial_uri(head.c_str(), "pbx.example"),
++		  "sip:07623453409@pbx.example");
++
++	/* two hyphens: 4 s from the early media; a comma after the digit
++	   is 2 s more before the next */
++	ASSERT_TRUE(sip::dial_split("07623453409--0,1", head, after));
++	EXPECT_EQ(head, "07623453409");
++	ASSERT_EQ(after.size(), 2u);
++	EXPECT_EQ(after[0].pause_ms, 4000u);
++	EXPECT_TRUE(after[0].early_media);
++	EXPECT_EQ(after[1].digit, '1');
++	EXPECT_EQ(after[1].pause_ms, 2000u);
++	EXPECT_TRUE(after[1].early_media);
++
++	/* the comma first: after the answer, as before */
++	ASSERT_TRUE(sip::dial_split("123,45", head, after));
++	ASSERT_EQ(after.size(), 2u);
++	EXPECT_FALSE(after[0].early_media);
++	EXPECT_FALSE(after[1].early_media);
++
++	/* no pause character, a URI, a name: dialled as it is */
++	EXPECT_FALSE(sip::dial_split("5551000", head, after));
++	EXPECT_FALSE(sip::dial_split("sip:alice@example.com-0", head, after));
++	EXPECT_FALSE(sip::dial_split("alice-0", head, after));
++}
++
++/* the digits as RFC 4733's events: 0-9 as themselves, * 10, # 11, A-D
++   12-15 */
++TEST(DialSplit, DtmfEvents)
++{
++	EXPECT_EQ(sip::dtmf_event('0'), 0);
++	EXPECT_EQ(sip::dtmf_event('9'), 9);
++	EXPECT_EQ(sip::dtmf_event('*'), 10);
++	EXPECT_EQ(sip::dtmf_event('#'), 11);
++	EXPECT_EQ(sip::dtmf_event('A'), 12);
++	EXPECT_EQ(sip::dtmf_event('d'), 15);
++	EXPECT_EQ(sip::dtmf_event('+'), -1);
++	EXPECT_EQ(sip::dtmf_event(','), -1);
++	EXPECT_EQ(sip::dtmf_event(' '), -1);
++}
++
+ /* a dial string that is a SIP URI of its own: sip:, sips:, user@host;
+    V.250's @ (digits after it) is not one */
+ TEST(DialUri, Uris)
+diff --git a/frontend/dmodemd/windows_dte.cpp b/frontend/dmodemd/windows_dte.cpp
+--- a/frontend/dmodemd/windows_dte.cpp
++++ b/frontend/dmodemd/windows_dte.cpp
+@@ -13,6 +13,8 @@
+ #include <cstring>
+ #include <string>
+ 
++#include <aclapi.h>
++
+ #include <dcore.h>
+ #include <log.h>
+ 
+@@ -366,14 +368,26 @@
+ /* see windows_dte.h */
+ bool ComDte::open(const char *port)
+ {
+-	std::string path = port;
++	std::string dev = port;
++	unsigned long baud = CBR_115200;
++	std::string::size_type comma = dev.find(',');
++
++	/* --com COM3,9600: a real null-modem cable, as fast as the DTE
++	   at the other end of it */
++	if (comma != std::string::npos) {
++		unsigned long b = strtoul(dev.c_str() + comma + 1, nullptr, 10);
++		if (b >= 110 && b <= 4000000)
++			baud = b;
++		dev.resize(comma);
++	}
++	std::string path = dev;
+ 	DCB dcb = {};
+ 	COMMTIMEOUTS to = {};
+ 	HANDLE h;
+ 
+ 	if (path.compare(0, 4, "\\\\.\\") != 0)
+ 		path = "\\\\.\\" + path;
+-	name_ = port;
++	name_ = dev;
+ 	h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+ 			nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+ 	if (h == INVALID_HANDLE_VALUE) {
+@@ -388,7 +402,7 @@
+ 		    (unsigned long)GetLastError());
+ 		return false;
+ 	}
+-	dcb.BaudRate = CBR_115200;
++	dcb.BaudRate = baud;
+ 	dcb.ByteSize = 8;
+ 	dcb.Parity = NOPARITY;
+ 	dcb.StopBits = ONESTOPBIT;
+@@ -401,7 +415,15 @@
+ 	dcb.fOutX = FALSE;
+ 	dcb.fInX = FALSE;
+ 	dcb.fNull = FALSE;
+-	dcb.fRtsControl = RTS_CONTROL_DISABLE;
++	/* RTS on all the time: the DTE at the other end of a real
++	   null-modem cable reads it as its CTS, and Windows' modem driver
++	   won't write a byte before CTS is high (error 692 without it);
++	   DMODEM_RTS=carrier makes it follow the carrier again, for
++	   com0com pairs that give it to the other end as DCD */
++	if (const char *rts = getenv("DMODEM_RTS"))
++		rts_always_ = strcmp(rts, "carrier") != 0;
++	dcb.fRtsControl = rts_always_ ? RTS_CONTROL_ENABLE :
++		RTS_CONTROL_DISABLE;
+ 	dcb.fAbortOnError = FALSE;
+ 	if (!SetCommState(h, &dcb)) {
+ 		ERR("--com %s: can't set it up (error %lu)\n", port,
+@@ -462,6 +484,10 @@
+    DCD when set up to) */
+ void ComDte::carrier(bool on)
+ {
++	/* with RTS on all the time it stays on after a call too: the DTE
++	   at the other end checks CTS before its next command */
++	if (rts_always_)
++		on = true;
+ 	EscapeCommFunction((HANDLE)port_, on ? SETRTS : CLRRTS);
+ }
+ 
+@@ -494,6 +520,8 @@
+ 	stop();
+ 	if (pipe_)
+ 		CloseHandle((HANDLE)pipe_);
++	if (pipe_dacl_)
++		LocalFree(pipe_dacl_);
+ }
+ 
+ /* see windows_dte.h */
+@@ -508,12 +536,53 @@
+ 	if (!connect) {
+ 		/* one instance, ours alone (FIRST_PIPE_INSTANCE: no other
+ 		   program has the name), for this machine's clients */
++		/* the seriver is a hypervisor (VMware / VirtualBox / Hyper-V) which
++		   connects to this pipe as SYSTEM, so the default owner-only DACL
++		   gives it "access denied"; open it up to this machine's local
++		   clients instead (remote clients are refused by the pipe mode) */
++		SECURITY_ATTRIBUTES sa;
++		SECURITY_DESCRIPTOR sd;
++		EXPLICIT_ACCESS_A ea;
++		ACL *sa_dacl = NULL;
++		PSID sid = NULL;
++		SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
++		ZeroMemory(&ea, sizeof(ea));
++		if (!AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID,
++					      DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &sid)) {
++			ERR("--pipe %s: can't make the pipe sid\n", path.c_str());
++			return false;
++		}
++		ea.grfAccessPermissions = GENERIC_READ | GENERIC_WRITE;
++		ea.grfAccessMode = SET_ACCESS;
++		ea.grfInheritance = NO_INHERITANCE;
++		ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
++		ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
++		ea.Trustee.ptstrName = (LPSTR)sid;
++		if (SetEntriesInAclA(1, &ea, NULL, &sa_dacl) != ERROR_SUCCESS) {
++			ERR("--pipe %s: can't make the pipe ACL\n", path.c_str());
++			FreeSid(sid);
++			return false;
++		}
++		sa.nLength = sizeof(sa);
++		sa.bInheritHandle = FALSE;
++		sa.lpSecurityDescriptor = &sd;
++		if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
++		    !SetSecurityDescriptorDacl(&sd, TRUE, sa_dacl, FALSE)) {
++			ERR("--pipe %s: can't make the security descriptor\n",
++			    path.c_str());
++			LocalFree(sa_dacl);
++			FreeSid(sid);
++			return false;
++		}
+ 		HANDLE h = CreateNamedPipeA(path.c_str(),
+ 			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+ 			FILE_FLAG_FIRST_PIPE_INSTANCE,
+ 			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+ 			PIPE_REJECT_REMOTE_CLIENTS,
+-			1, PIPE_BUFFER, PIPE_BUFFER, 0, nullptr);
++			1, PIPE_BUFFER, PIPE_BUFFER, 0, &sa);
++		/* the pipe keeps a reference to the ACL until it is closed */
++		pipe_dacl_ = sa_dacl;
++		FreeSid(sid);
+ 		if (h == INVALID_HANDLE_VALUE) {
+ 			ERR("--pipe %s: can't make it (error %lu)\n",
+ 			    path.c_str(), (unsigned long)GetLastError());
+diff --git a/frontend/dmodemd/windows_dte.h b/frontend/dmodemd/windows_dte.h
+--- a/frontend/dmodemd/windows_dte.h
++++ b/frontend/dmodemd/windows_dte.h
+@@ -21,11 +21,15 @@
+  *             The app's DTR dropped (or its port closed) hangs the
+  *             modem up; the modem's DSR and CTS are on while dmodemd is
+  *             there, its DCD with the carrier.
+- *    ComDte   a COM port: one end of a virtual null-modem pair (com0com)
+- *             whose other end the DTE (dial-up networking, a terminal or
+- *             fax program) opens as its modem.  The other end's DTR,
+- *             our DSR, dropped hangs the modem up; our RTS follows the
+- *             carrier (com0com can give it to the other end as DCD).
++ *    ComDte   a COM port: one end of a null-modem pair (a real cable,
++ *             or com0com's) whose other end the DTE (dial-up
++ *             networking, a terminal or fax program) opens as its
++ *             modem.  The other end's DTR, our DSR, dropped hangs the
++ *             modem up; our RTS is on all the time, the other end's
++ *             CTS, since Windows' modem driver waits for it (692
++ *             otherwise).  DMODEM_RTS=carrier makes it follow the
++ *             carrier, for com0com pairs that give it to the other end
++ *             as DCD.
+  *
+  *    All stand on a socket for the main loop's select(), which on
+  *    Windows takes nothing else: the TCP connection itself, or for the
+@@ -138,6 +142,9 @@
+ 	void reader() override;
+ 	void carrier(bool on) override;
+ 
++	/* RTS on all the time (see above); DMODEM_RTS=carrier takes it
++	   back to following the carrier */
++	bool rts_always_ = true;
+ 	void *port_ = nullptr;          /* HANDLE */
+ };
+ 
+@@ -171,6 +178,8 @@
+ 	/* the pipe (HANDLE): made, or while connected; and whether a
+ 	   client is there (under mu_) */
+ 	void *pipe_ = nullptr;
++	/* the ACL handed to the pipe (kept while it is open) */
++	void *pipe_dacl_ = nullptr;
+ 	bool up_ = false;
+ };
+ 
