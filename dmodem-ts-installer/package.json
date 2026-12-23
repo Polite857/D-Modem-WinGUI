@@ -1,0 +1,26 @@
+{
+  "name": "dmodem-ts-installer",
+  "version": "2.1.1",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "D-Modem-WinGUI：D-Modem Windows 安装向导与控制面板（TypeScript + Node Legacy SEA + Win32 FFI）",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@koromix/koffi-win32-x64": "^3.5.1",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "koffi": "^3.5.1",
+    "pe-library": "^2.0.3",
+    "postject": "^1.0.0-alpha.6",
+    "rcedit": "^5.0.2",
+    "resedit": "^3.1.1",
+    "typescript": "^7.1.2"
+  }
+}
