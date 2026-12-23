@@ -1,0 +1,693 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (C) 2026 D-Modem Authors
+ *
+ *    dsp.h - internal definitions of the open data pump library
+ *
+ *    This is a from-scratch C replacement for the interface exported by
+ *    the binary-only dsplibs.o.  It provides the same entry points
+ *    (prop_dp_init, dcr_*, dp_runtime_*, RD_*, CID_*, VOICE_*, FAX_*)
+ *    and implements the low-speed data pumps: call progress, V.21,
+ *    V.23, Bell 103, V.22, Bell 212A and V.22bis.
+ *
+ */
+
+#ifndef __DSP_H__
+#define __DSP_H__
+
+/* the interface to the modem core: the data pumps register and exchange
+   bits through modem_dp.h, read and set parameters through modem_param.h,
+   and dsplibs.h is the rest of the library's interface (both ways) */
+#include <cstring>
+
+#include "dm_types.h"
+#include "reinit.h"
+
+#include <modem_dp.h>
+#include <modem_param.h>
+#include <dsplibs.h>
+
+namespace dsp {
+
+/* debug output (dsplibs_debug_printf), routed through modem_debug.cpp like
+   the original library; the format, a literal, comes first */
+#define DSP_DBG(...) do { if (dsplibs_debug_level > 1) \
+	dsplibs_debug_printf("dsp: " __VA_ARGS__); } while (0)
+/* per symbol traces, only for development */
+#define DSP_TRACE(...) do { if (dsplibs_debug_level > 4) \
+	dsplibs_debug_printf("dsp: " __VA_ARGS__); } while (0)
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* nominal transmit amplitude for 16 bit linear samples (about -12 dBFS) */
+#define DSP_TX_AMPLITUDE 8000.0f
+
+/*
+ *    shared runtime object (dp_runtime_create)
+ *
+ *    It survives the switch from the call progress pump to the
+ *    modulation pump, so the call progress pump can tell the data pump
+ *    which answer tone it already heard.
+ */
+#define ANSTONE_NONE  0
+#define ANSTONE_2100  1   /* ITU V.25 ANS / V.8 ANSam */
+#define ANSTONE_2225  2   /* Bell answer tone */
+#define ANSTONE_V8BIS 3   /* V.8bis's MRe or CRe (a K56flex digital modem) */
+#define ANSTONE_PEP   4   /* PEP's timing tones, 1437.5 + 1687.5 Hz (Telebit) */
+
+struct dp_runtime {
+	struct modem *modem;
+	s16 answer_tone;
+	s32 answer_tone_end;       /* sample counter when the tone was seen */
+	s16 ans_sent;           /* the answer tone is already sent: an
+				   automode fallback skips it */
+	s16 v32_automode;       /* V.32bis started by the V.8/V.34 pump:
+				   keep the V.22bis fallback */
+	s16 after_v8;           /* the modulation was agreed in V.8: the
+				   caller starts at once after CJ */
+	s16 v8_for;             /* a forced V.21 caller heard 2100 Hz: V.8
+				   (if it is ANSam) for V.21 alone, then
+				   back to it */
+	s16 v8_tried;
+	s16 law;                /* the G.711 network: 1 mu-law, 2 A-law, 0
+				   unknown (then $DSP_G711) */
+	s16 pcm;                /* V.91: the received codes as they are
+				   (no DC removal) */
+	s16 analog;             /* an analogue line (dp_runtime_set_analog) */
+	s16 framed;             /* the link frames its bits
+				   (dp_runtime_set_framed) */
+	s32 v110;               /* a clear channel's V.110 user rate
+				   (+CBST), 0 for none (the answerer then
+				   finds one the caller sends) */
+	s32 v110_rate;          /* the clear pump's: the V.110 user rate
+				   the call runs at, 0 for none */
+	s16 vcvm_peer;          /* V.8 agreed on V.cvm: the peer's ... */
+	unsigned char vcvm_info[2];     /* ... information field (Annex A) */
+	s16 v8bis_sig;          /* V.8 bis: the initiating signal call
+				   progress heard (v8bis::Sig), for
+				   DP_V8BIS */
+};
+
+/*
+ *    small DSP helpers (dsp_util.cpp)
+ */
+
+typedef struct {
+	float re, im;
+} cplx;
+
+/* the complex number re + j im */
+static inline cplx cplx_make(float re, float im) { cplx c = { re, im }; return c; }
+/* a + b */
+static inline cplx cplx_add(cplx a, cplx b) { return cplx_make(a.re + b.re, a.im + b.im); }
+/* a - b */
+static inline cplx cplx_sub(cplx a, cplx b) { return cplx_make(a.re - b.re, a.im - b.im); }
+/* a * b */
+static inline cplx cplx_mul(cplx a, cplx b)
+{
+	return cplx_make(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
+}
+/* a times the conjugate of b */
+static inline cplx cplx_mulc(cplx a, cplx b) /* a * conj(b) */
+{
+	return cplx_make(a.re * b.re + a.im * b.im, a.im * b.re - a.re * b.im);
+}
+/* a times the real s */
+static inline cplx cplx_scale(cplx a, float s) { return cplx_make(a.re * s, a.im * s); }
+/* the power |a|^2 */
+static inline float cplx_pow(cplx a) { return a.re * a.re + a.im * a.im; }
+
+/*
+ *    The building blocks below are classes with plain data: an object of
+ *    one is ready to use zeroed (as part of a pump allocated with calloc)
+ *    and is set up by its init method.
+ */
+
+/* sine oscillator with phase continuity across frequency changes */
+struct Osc {
+	double phase;   /* cycles, 0..1 */
+	double inc;     /* cycles per sample */
+
+	/* freq in Hz (negative: the other way round), srate in samples/s;
+	   the phase goes on from where it is */
+	void  set_freq(float freq, s32 srate);
+	float next();           /* sin(), then advance */
+	cplx  next_cplx();      /* exp(j phase), then advance */
+};
+
+/* second order IIR section */
+struct Biquad {
+	float b0, b1, b2, a1, a2;
+	float z1, z2;
+
+	/* design for a centre or corner freq (Hz) and q at srate, and
+	   clear the state */
+	void bandpass(float freq, float q, s32 srate);
+	void lowpass(float freq, float q, s32 srate);
+	void highpass(float freq, float q, s32 srate);
+	/* one sample through the section (transposed direct form II) */
+	float run(float x)
+	{
+		float y = b0 * x + z1;
+		z1 = b1 * x - a1 * y + z2;
+		z2 = b2 * x - a2 * y;
+		return y;
+	}
+private:
+	/* coefficients normalized by a0, state cleared */
+	void set(double b0, double b1, double b2, double a0, double a1,
+		 double a2);
+};
+
+/* a forced V.21 caller's first block: after a 2100 Hz answer tone, once
+   a call, to the V.8 pump (dsp_glue.cpp) */
+s16 dp_v8_first(struct modem *m, enum DP_ID id);
+
+/* block Goertzel tone power estimator */
+struct Goertzel {
+	float coef;
+	float s1, s2;
+	s16 n, len;
+	float power;    /* last complete block: mean square of the tone */
+
+	/* tone freq (Hz), block of len samples at srate */
+	void init(float freq, s16 len, s32 srate);
+	s16  run(float x);      /* 1 when a block is complete */
+};
+
+/* single pole power tracker */
+struct PowerMeter {
+	float alpha;
+	float power;
+
+	/* time constant in seconds at srate; power back to 0 */
+	void init(float time_const_sec, s32 srate);
+	/* one sample in, the running mean of x^2 out */
+	float run(float x)
+	{
+		power += alpha * (x * x - power);
+		return power;
+	}
+};
+
+/* V.22 / V.22bis scrambler (1 + x^-14 + x^-17) */
+struct V22Scrambler {
+	u32 reg;
+	s16 ones;
+
+	/* one bit (0/1) in, the line bit out */
+	s16 scramble(s16 bit);
+	/* one line bit in, the data bit out */
+	s16 descramble(s16 bit);
+};
+
+/* root raised cosine impulse response, t in symbol periods */
+float rrc_pulse(float t, float alpha);
+
+/* rational sample rate converter L/M (polyphase FIR, 70 dB stop band,
+   cut off at 3870 Hz: 0.484 of 8000 Hz) */
+#define RESAMPLER_MAX_TAPS 160
+struct Resampler {
+	s16 L, M, taps, t;
+	const float *h;         /* L * taps, phase major */
+	float hist[2 * RESAMPLER_MAX_TAPS];
+	s16 pos;
+
+	/* 8000 <-> 9600 Hz: (L, M) = (6, 5) or (5, 6); 9600 <-> 16000 Hz:
+	   (5, 3) or (3, 5) */
+	s16 init(s16 L, s16 M);
+	/* one input sample in; returns the number of outputs (0 to 2) */
+	s16 run(float x, float out[2]);
+};
+
+/* dB helper: power of a sine of amplitude 'a' */
+static inline float tone_power(float a) { return a * a / 2; }
+
+/* timing helpers: ms milliseconds as a number of samples at srate */
+static inline s32 ms2samples(s32 ms, s32 srate)
+{
+	return static_cast<s32>(s64{ms} * srate / 1000);
+}
+
+/*
+ *    FSK modulator / demodulator (dp_fsk.cpp), also used for caller ID
+ */
+struct FskMod {
+	Osc osc;
+	float mark, space;
+	float amp;
+	s32 srate;
+
+	/* mark and space in Hz, amp the peak sample value */
+	void  init(float mark, float space, float amp, s32 srate);
+	/* the next sample of the tone for bit (1 mark, 0 space) */
+	float next(s16 bit);
+};
+
+struct FskDemod {
+	s32 srate;
+	float sign;             /* +1 if mark is above space */
+	float half_shift;
+	Biquad pre;             /* channel band pass */
+	Osc lo;                 /* down converter */
+	Biquad lp_re[2], lp_im[2];
+	cplx prev;
+	PowerMeter pwr;         /* base band power */
+	float dev_avg;          /* average |frequency deviation| */
+	float dev_alpha;
+	float on_level, off_level;
+	s16 carrier;
+	/* bit clock recovery */
+	float bit_phase, bit_inc, bit_gain;
+	s16 last_dec;
+
+	/* mark and space in Hz, baud in bit/s */
+	void init(float mark, float space, float baud, s32 srate);
+	/* returns the recovered bit (0/1) at the bit center, or -1 */
+	s16  run(float x);
+};
+
+/* an FSK transmitter on its own bit clock: at each bit boundary the
+   next bit from a source, next() (0 or 1; < 0 when it has no more,
+   which ends the signal) */
+struct FskBitTx {
+	FskMod mod;
+	float phase, inc;       /* the bit clock: a bit due at 1 */
+	s16 bit;                /* the one going out */
+	s16 ended;              /* the source had no more */
+
+	/* mark and space (Hz), peak amplitude amp, baud bit/s at srate;
+	   the clock from phase_ (1: the first bit at once), a mark until
+	   then */
+	void init(float mark, float space, float amp, float baud, s32 srate,
+		  float phase_ = 0)
+	{
+		mod.init(mark, space, amp, srate);
+		phase = phase_;
+		inc = baud / srate;
+		bit = 1;
+		ended = 0;
+	}
+	/* the next sample begins a bit */
+	bool edge() const { return phase + inc >= 1; }
+	/* the next sample; 0 once ended */
+	template <class Next> float sample(Next next)
+	{
+		phase += inc;
+		if (phase >= 1) {
+			s16 b;
+			phase -= 1;
+			b = next();
+			if (b < 0) {
+				ended = 1;
+				return 0;
+			}
+			bit = b & 1;
+		}
+		return mod.next(bit);
+	}
+};
+
+/* an asynchronous character receiver on a demodulator's decisions
+   (the text telephones', fixed-line SMS's) */
+struct Uart {
+	float bit_len;          /* samples a bit */
+	s16 nbits;              /* data bits a character (parity among
+				   them) */
+	s16 busy;               /* in a character */
+	s16 n;                  /* the bit due next, -1 the start */
+	s16 prev;               /* the last decision */
+	float pos;              /* samples into the character */
+	u16 bits;
+
+	/* baud bit/s, nbits_ data bits, at srate; idle */
+	void init(float baud, s16 nbits_, s32 srate)
+	{
+		*this = Uart();
+		bit_len = srate / baud;
+		nbits = nbits_;
+		prev = 1;
+	}
+	/* a sample's decision dec (1: mark) while on (a carrier, the
+	   receiver listening): a character's bits when its stop bit is
+	   good, else -1 */
+	s32 run(s16 dec, bool on)
+	{
+		if (!on) {
+			busy = 0;
+			prev = 1;
+			return -1;
+		}
+		if (!busy) {
+			if (prev && !dec) {
+				busy = 1;
+				pos = 0;
+				n = -1;
+				bits = 0;
+			}
+			prev = dec;
+			return -1;
+		}
+		prev = dec;
+		pos += 1;
+		/* each bit at its middle */
+		if (pos < (n + 1.5f) * bit_len)
+			return -1;
+		if (n < 0) {
+			if (dec)
+				busy = 0;       /* a glitch, not a start */
+			else
+				n = 0;
+			return -1;
+		}
+		if (n < nbits) {
+			bits |= static_cast<u16>((dec & 1) << n);
+			n++;
+			return -1;
+		}
+		busy = 0;
+		return dec ? bits : -1;
+	}
+};
+
+/* the answerer's start (4.3/V.25, 8.2/V.8): 200 ms of silence (V.8's
+   0.2 s at least; the core's answer delay, its S-register of 2 s, is
+   V.25's silent interval of 1.8 to 2.5 s, the answer tone then within
+   it), the 2100 Hz answer tone, 75 ms of silence */
+#define ANS_SILENCE_MS  200
+#define ANS_TONE_MS     3300
+#define ANS_GAP_MS      75
+
+/* a carrier detector with hysteresis on a power: on above one level,
+   off below another */
+struct CarrierDetect {
+	float on_level, off_level;
+	s16 on;
+
+	/* the levels as the amplitudes of tones */
+	void init(float on_amp, float off_amp)
+	{
+		on_level = tone_power(on_amp);
+		off_level = tone_power(off_amp);
+		on = 0;
+	}
+	/* the power now: 1 as the carrier comes, -1 as it goes, else 0 */
+	s16 run(float power)
+	{
+		if (!on && power > on_level) {
+			on = 1;
+			return 1;
+		}
+		if (on && power < off_level) {
+			on = 0;
+			return -1;
+		}
+		return 0;
+	}
+};
+
+/* a Bell 103 caller's mark and space (1270 and 1070 Hz, its originate
+   band) with most of the power in them, in blocks of 20 ms */
+struct Bell103Detect {
+	Goertzel g1270, g1070;
+	float energy;           /* of the block so far */
+	s32 blocks;             /* in a row with the tones */
+
+	/* at srate, nothing found yet */
+	void init(s32 srate)
+	{
+		g1270.init(1270, srate / 50, srate);
+		g1070.init(1070, srate / 50, srate);
+		energy = 0;
+		blocks = 0;
+	}
+	/* a sample in: a block's end counted if it had the tones */
+	void run(float x)
+	{
+		energy += x * x;
+		g1070.run(x);
+		if (g1270.run(x)) {
+			float mean = energy / g1270.len;
+			blocks = g1270.power + g1070.power > 0.6f * mean &&
+				mean > tone_power(150) ? blocks + 1 : 0;
+			energy = 0;
+		}
+	}
+	/* 100 ms of it */
+	bool found() const { return blocks >= 5; }
+};
+
+/* the data bits' end in the modem core, for the parts of a pump that
+   send or receive them: get() what to send (ones when the core has
+   none), put() what came */
+struct CoreBits {
+	struct modem *modem;
+	/* instead of the core: a host's bits (V.34 half-duplex for a fax
+	   machine, v34.h), from hget(hctx, ...) and to hput(hctx, ...) */
+	void (*hget)(void *ctx, unsigned char *bits, s32 n) = nullptr;
+	void (*hput)(void *ctx, const unsigned char *bits, s32 n) = nullptr;
+	void *hctx = nullptr;
+
+	/* n bits to send into bits (ones where the core has none) */
+	void get(unsigned char *bits, s32 n) const
+	{
+		std::fill_n(bits, n, 1);
+		if (hget)
+			hget(hctx, bits, n);
+		else
+			modem_get_bits(modem, 1, bits, n);
+	}
+	/* n bits received to the core */
+	void put(const unsigned char *bits, s32 n) const
+	{
+		if (hput)
+			hput(hctx, bits, n);
+		else
+			modem_put_bits(modem, 1, const_cast<u8 *>(bits), n);
+	}
+};
+
+/*
+ *    data pump registration helpers: *_init registers the pump's DP_IDs
+ *    with the modem core (prop_dp_init), *_exit takes them back
+ */
+s16 dp_callprog_init(void);
+void dp_callprog_exit(void);
+s16 dp_fsk_init(void);
+void dp_fsk_exit(void);
+/* the text telephone pumps (dp_text.cpp) */
+s16 dp_text_init(void);
+s16 dp_contactid_init(void);
+void dp_contactid_exit(void);
+s16 dp_sms_init(void);
+void dp_sms_exit(void);
+s16 dp_relay_init(void);
+void dp_relay_exit(void);
+s16 dp_v8bis_init(void);
+void dp_v8bis_exit(void);
+void dp_text_exit(void);
+s16 dp_v22_init(void);
+void dp_v22_exit(void);
+s16 dp_v32_init(void);
+void dp_v32_exit(void);
+s16 dp_v26_init(void);
+void dp_v26_exit(void);
+s16 dp_v26bis_init(void);
+void dp_v26bis_exit(void);
+s16 dp_hst_init(void);
+void dp_hst_exit(void);
+s16 dp_vfc_init(void);
+void dp_vfc_exit(void);
+s16 dp_v29fp_init(void);
+void dp_v29fp_exit(void);
+s16 dp_v61_init(void);
+void dp_v61_exit(void);
+s16  dp_v34_init(void);
+void dp_v34_exit(void);
+s16  dp_vcvm_init(void);
+void dp_vcvm_exit(void);
+s16  dp_vwb_init(void);
+void dp_vwb_exit(void);
+s16  dp_pep_init(void);
+void dp_pep_exit(void);
+s16  dp_clear_init(void);
+void dp_clear_exit(void);
+s16  dp_4wire_init(void);
+void dp_4wire_exit(void);
+
+/* DTMF generator used by the call progress pump and the voice object */
+struct DtmfGen {
+	Osc lo, hi;
+	float amp_lo, amp_hi;
+
+	/* 0-9, *, #, A-D (or a-d); -1 for anything else */
+	s16   set(char digit, s32 srate);
+	/* the next sample of the dual tone */
+	float next();
+};
+
+/* DTMF detector (the voice object, and Contact ID's receiver with
+   blocks of 16 ms): Goertzel filters at the eight frequencies over
+   blocks of 25.6 ms; a digit is on after two blocks of it in a row
+   (51 ms, Q.24's 40 ms tones and V.253's 25 ms minimum), off after a
+   block without it or at a quarter of its level */
+struct DtmfDetect {
+	enum Event { NONE, ON, OFF };
+
+	s16 n_block;            /* samples a block */
+	float coef[8];          /* 2 cos(2 pi f / srate) */
+	float s1[8], s2[8];
+	float energy;
+	s16 n;
+	char last;              /* the last block's digit, 0 if none */
+	char digit;             /* the digit on, 0 if none */
+	float ref;              /* its first block's energy */
+
+	/* at srate, blocks of block8k samples at 8000 Hz (as many ms at
+	   srate; 205 by default), nothing on */
+	void init(s32 srate, s16 block8k = 205);
+	/* one sample: ON when a digit comes on (digit has it), OFF when it
+	   goes, else NONE */
+	Event sample(float x);
+	/* the digit of a block of energy e and Goertzel powers p, 0 if it
+	   has none */
+	char classify(float e, const float *p) const;
+};
+
+/* call progress tones (E.180) after dialling (the voice object, V.253
+   9.1.1): the ringing tone, steady 400 to 480 Hz (alone, or 440 + 480 Hz
+   or 400 + 450 Hz) on for 0.6 s or more (the UK's 0.4 + 0.4 s with its
+   0.2 s gap is one ring), off 0.3 s or more between rings; and a busy
+   or congestion tone's cadence, four rounds of 0.2 to 0.8 s on and off
+   in the band of call progress tones; and an answer tone, 2100 Hz (ANS,
+   ANSam: a fax or data answer) or 2225 Hz (Bell's, or V.22's unscrambled
+   ones: a data answer), 0.3 s of it.  On blocks of 20 ms. */
+struct CallToneDetect {
+	Goertzel g[5];          /* 400, 425, 440, 450, 480 Hz */
+	Goertzel ans[2];        /* 2100, 2225 Hz */
+	s32 ans_run[2], ans_drop[2];
+	Biquad band;            /* the busy tones' band, around 480 Hz */
+	float energy, band_energy;
+	s16 n, len;
+	/* the ringing tone: blocks of the segment that goes on (gaps of 40
+	   ms at most), off since its last block, of segments of 0.3 s or
+	   more in the burst; blocks since the ring sounded last */
+	s32 seg, drop, burst;
+	s32 since_ring;
+	/* the busy tone's cadence: the band on, blocks of its run, rounds */
+	s32 band_on, band_run, rounds;
+
+	u16 rings;              /* rings heard */
+	bool ringing;           /* one sounds */
+	u16 busy;               /* busy cadences heard (each four rounds) */
+	u16 answer[2];          /* answer tones heard: 2100, 2225 Hz */
+
+	/* at srate, nothing heard */
+	void init(s32 srate);
+	/* one sample of the line */
+	void sample(float x);
+	/* ms since a ring sounded last (since the start if none did) */
+	s32 quiet_ms() const { return since_ring * 20; }
+	/* one block's verdicts */
+	void block();
+};
+
+/* a calling tone heard by an answerer: a fax machine's CNG (4.2/T.30:
+   1100 Hz +-38 Hz, 0.5 s on, 3 s off), or by init()'s freq the V.25
+   calling tone of a data modem (1300 Hz +-15 Hz, 0.5 to 0.7 s on, 1.5
+   to 2 s off).  On blocks of 20 ms: a block is on when freq - 25, freq
+   or freq + 25 Hz (each filter some 25 Hz wide: T.30's tolerance) has
+   60 per cent of its energy, less what an answer tone has (2100 Hz: our
+   own, in an echo), that rest not too quiet (-50 dBFS rms); a burst is
+   a run of 0.36 to 0.8 s of them (a block's dropout taken in) that
+   ends.  A data modem's signals are no pure tone near 1100 Hz before
+   its connection (V.22's unscrambled ones, 1050 Hz, come after the
+   answer tone, and go on), and one tone held longer is no calling
+   tone.  A run of 0.2 to 0.36 s is a burst cut short (cut): a caller
+   that stops its tone on hearing the answer tone. */
+struct CngDetect {
+	Goertzel tone[3], ans;  /* freq - 25, freq, freq + 25; 2100 Hz */
+	float energy;
+	s16 n, len;
+	s32 run, drop;          /* blocks on in the run, off since */
+	u16 bursts;             /* bursts heard */
+	u16 cut;                /* bursts cut short */
+
+	/* at srate, the tone at freq Hz, nothing heard */
+	void init(s32 srate, s16 freq = 1100);
+	/* one sample of the line */
+	void sample(float x);
+	/* ms of the tone in the run going on (0 when off) */
+	s32 run_ms() const { return drop ? 0 : run * 20; }
+	/* one block's verdict */
+	void block();
+};
+
+/* who is calling, from what the caller sends before an answer tone (the
+   line answered silently): a person's speech, or a calling modem's
+   tones.  Blocks of 20 ms, each with Goertzel filters at the tones a
+   calling modem or fax machine sends (V.25's CT 1300 Hz, V.8's CI on
+   V.21's low channel 980 to 1180 Hz, CNG 1100 Hz, V.8 bis's 1375+2002
+   Hz and its others, the answer tones): a block whose two strongest of
+   them hold most of its energy is a tone's; one loud enough whose
+   energy is spread wide is speech's.  A calling machine is CT, V.21's
+   low channel (CI, and CNG, which lies in its band) or V.8 bis's CRe
+   for 100 ms on end; speech counts block by block. */
+struct CallerListen {
+	enum { NTONES = 17 };
+	Goertzel g[NTONES];
+	float energy;
+	s16 n, len;
+	s32 speech_blocks;      /* blocks of speech heard */
+	s16 run_ct, run_ci, run_cre;  /* blocks on end of each */
+	bool modem;             /* a calling machine's tone heard */
+
+	/* at srate, nothing heard */
+	void init(s32 srate);
+	/* one sample of the line */
+	void sample(float x);
+	/* ms of speech heard so far */
+	s32 speech_ms() const { return speech_blocks * 20; }
+	/* one block's verdict */
+	void block();
+};
+
+/* the ring signal of a line on hook, as a modem codec hears it with its
+   line monitor (caller ID) path on: a large wave of 15 to 70 Hz (the
+   bell's 20 or 25 Hz, Japan's 16 Hz, a few 50 Hz), at 90 V and more on
+   the line, the codec's samples near or at full scale.  Low passed at
+   80 Hz (the voice band gone); a burst starts after 50 ms of its
+   envelope above 4000 and ends after 150 ms below 1500 (Smart Link's
+   levels); in a burst each cycle (its rise through 0, at levels above
+   100) is a pulse, as a ring indicator line gives them
+   (dcore::Modem::ring()). */
+struct RingDetect {
+	Biquad lp[2];
+	float env, decay;
+	bool on;                /* a burst */
+	s32 on_samples, off_samples;
+	s16 sign;               /* the wave's last (1 up, -1 down, 0 none) */
+	s32 srate;
+
+	/* at srate, no burst */
+	void init(s32 srate);
+	/* one sample: true at a pulse */
+	bool sample(float x);
+};
+
+/* sample format helpers: the modem core always uses S16_LE */
+/* x saturated to the s16 range (and truncated toward 0) */
+static inline s16 dsp_clip16(float x)
+{
+	if (x > 32767.0f)
+		return 32767;
+	if (x < -32768.0f)
+		return -32768;
+	return static_cast<s16>(x);
+}
+
+} // namespace dsp
+
+#endif /* __DSP_H__ */
