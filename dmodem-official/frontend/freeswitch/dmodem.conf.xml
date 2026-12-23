@@ -1,0 +1,74 @@
+<!--
+  dmodem.conf.xml: mod_dmodem's configuration (autoload_configs/)
+
+  <settings> holds the module's defaults, each <profile> what the dmodem
+  application does with a call:
+
+    <action application="dmodem" data="bbs"/>
+
+  and dmodem_send_fax / dmodem_receive_fax take <settings>.
+-->
+<configuration name="dmodem.conf" description="DModem software modem">
+  <settings>
+    <!-- the modem's debug output (0 none, 1 the connection, 3 the
+         handshake, 5 everything) at the DEBUG log level -->
+    <param name="debug" value="0"/>
+
+    <!-- the jitter buffer the applications put on the channel, in ms (0:
+         none; a channel's own jitterbuffer_msec takes precedence): without
+         one, a packet a few ms late costs the modem a frame -->
+    <param name="jitter-buffer" value="60"/>
+
+    <!-- fax: dmodem receives a fax machine's call into
+         <fax-dir>/<date>-<time>-<caller>-<uuid>.tif (fax: false turns
+         this off); fax-ident is our number (CSI, TSI) -->
+    <!-- <param name="fax" value="true"/> -->
+    <!-- <param name="fax-dir" value="/var/lib/freeswitch/storage/fax"/> -->
+    <!-- <param name="fax-ident" value="+1 555 0100"/> -->
+    <!-- <param name="fax-max-rate" value="14400"/> -->
+    <!-- error correction mode offered (false: without) -->
+    <!-- <param name="fax-ecm" value="true"/> -->
+    <!-- over T.38 when the channel goes over to it (false: on the audio;
+         a call's fax_enable_t38=false, the same for that call) -->
+    <!-- <param name="fax-t38" value="true"/> -->
+  </settings>
+
+  <profiles>
+    <!-- the data to a TCP server: a BBS, a telnet host -->
+    <profile name="bbs">
+      <param name="mode" value="tcp"/>
+      <param name="host" value="127.0.0.1"/>
+      <param name="port" value="2323"/>
+    </profile>
+
+    <!-- the data to a program on a pty, here pppd: dial-up IP.  The
+         program has DMODEM_CHANNEL, DMODEM_UUID, DMODEM_PROFILE,
+         DMODEM_RATE and DMODEM_CALLERID in its environment. -->
+    <profile name="ppp">
+      <param name="mode" value="exec"/>
+      <param name="command" value="exec /usr/sbin/pppd nodetach noauth local lock passive 192.168.77.1:192.168.77.2"/>
+    </profile>
+
+    <!-- every option:
+    <profile name="example">
+      <param name="mode" value="tcp"/>        tcp, unix or exec
+      <param name="host" value="bbs.example.org"/>
+      <param name="port" value="23"/>
+      <param name="path" value="/run/modemmenu/modemmenu.sock"/>  mode unix: the server's socket
+      <param name="header" value="false"/>    tcp, unix: the call's details first (DMODEM_* lines)
+      <param name="handoff" value="false"/>   unix with header: the modem's line itself to the server (SCM_RIGHTS)
+      <param name="command" value="exec /usr/sbin/pppd ..."/>
+      <param name="init" value="+MS=34"/>     more AT commands for the modem
+      <param name="answer" value="ATA"/>      the command line that answers (AT+MS=132;A)
+      <param name="law" value="auto"/>        ulaw, alaw or auto (the channel's codec)
+      <param name="clear" value="false"/>     true: the call is a clear 64 kbit/s channel (AT+MS=CLEAR on the channel's octets as they are, an ISDN data call's); auto (the default) is false here
+      <param name="timeout" value="60"/>      seconds for the modems to connect, then for the server (tcp, unix) to take the call
+      <param name="jitter-buffer" value="60"/> ms, as in settings
+      <param name="fax" value="true"/>        and the fax settings, as above
+      <param name="voice" value="7000@default"/>  a person calling goes to this extension (exten@context, exten in the call's context, or a dial string with a /); the modem answers when its leg ends or the caller's modem asks for data
+      <param name="voice-listen" value="3"/>  seconds listening for a person first (0: none looked for)
+      <param name="voice-dsvd" value="false"/> true: a DSVD (V.70) or ASVD (V.61) modem's voice channel to the voice extension while the data goes on; open: ours opens it at once
+    </profile>
+    -->
+  </profiles>
+</configuration>
