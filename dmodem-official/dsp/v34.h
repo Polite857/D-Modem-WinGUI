@@ -1,0 +1,834 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (C) 2026 D-Modem Authors
+ *
+ *    v34.h - ITU V.34 data pump: shared definitions
+ *
+ */
+
+#ifndef __V34_H__
+#define __V34_H__
+
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "dm_types.h"
+#include "bits.h"
+#include "qam.h"
+
+namespace dsp {
+
+/* symbol rates, in the order of the INFO and MP fields */
+enum {
+	V34_BAUD_2400,
+	V34_BAUD_2743,
+	V34_BAUD_2800,
+	V34_BAUD_3000,
+	V34_BAUD_3200,
+	V34_BAUD_3429,
+	V34_NBAUDS
+};
+
+struct v34_baud {
+	s16 nominal;            /* rounded symbol rate */
+	s16 a, c;               /* symbol rate = 2400 * a / c */
+	s16 d[2], e[2];         /* carrier = symbol rate * d / e (low, high) */
+	s16 J, P;               /* data frame: J mapping frames, P per frame */
+};
+extern const struct v34_baud v34_bauds[V34_NBAUDS];
+
+/* the symbol rate of V34_BAUD_* b, in symbols/s */
+static inline float v34_symbol_rate(s16 b)
+{
+	return 2400.0f * v34_bauds[b].a / v34_bauds[b].c;
+}
+
+/* the carrier of symbol rate b, low (0) or high (1), in Hz */
+static inline float v34_carrier(s16 b, s16 high)
+{
+	return v34_symbol_rate(b) * v34_bauds[b].d[high] / v34_bauds[b].e[high];
+}
+
+struct v34_rate {
+	s16 b, m_min, m_exp;
+};
+extern const struct v34_rate v34_rates[V34_NBAUDS][14];
+/* and with the auxiliary channel: N * 2400 + 200 bit/s in all */
+extern const struct v34_rate v34_aux_rates[V34_NBAUDS][14];
+/* the auxiliary channel's bits per data frame W (8.3/V.34) */
+static inline s16 v34_aux_w(s16 baud)
+{
+	return baud == V34_BAUD_2743 || baud == V34_BAUD_3429 ? 7 : 8;
+}
+
+/* the auxiliary channel's 200 bit/s (8.3/V.34; unscrambled): get() the
+   next bit to send, put() one received; with no get(), ones (an idle
+   clear secondary channel, Annex A.3.1.1), with no put() nothing */
+struct V34Aux {
+	void *ctx = nullptr;
+	s16 (*get)(void *ctx) = nullptr;
+	void (*put)(void *ctx, s16 bit) = nullptr;
+};
+extern const signed char v34_quarter[416][2];
+extern const cplx v34_trn4[4];
+cplx v34_pp(s32 i);
+
+/* MP style frames coming in (bits.h): V.90's Ja and CP, V.92's Ja,
+   CPt, CPu, CPus and SUVu.  After a sync of 17 ones and a zero their
+   bits go into b, their length from their header, their CRC checked at
+   the end (v90.cpp) */
+#define SYNC_FRAME_MAX  3000
+struct SyncFrames {
+	enum Kind {
+		DIL90,          /* V.90's Ja: its length at bit 50 */
+		DIL92,          /* V.92's Ja */
+		CP90,           /* V.90's CP and CPt: at bit 129 */
+		CP92,           /* V.92's CPt and CPu, and CPus and SUVu of 51
+				   bits */
+	};
+	/* add() and bit() */
+	enum { NONE = 0, GOOD = 1, BAD_CRC = -1, BAD_LENGTH = -2 };
+
+	Kind kind;
+	s16 max;                /* the longest frame taken */
+	u32 sr;                 /* bit()'s last bits, the newest in bit 0 */
+	unsigned char b[SYNC_FRAME_MAX];
+	s16 n;                  /* bits in b: 0, none (looking for a sync) */
+	s16 len;                /* the frame's length, 0 until known */
+
+	/* cleared, for frames of kind k of max_len bits at most */
+	void init(Kind k, s16 max_len = SYNC_FRAME_MAX);
+	/* a frame begins: its sync in b */
+	void start();
+	/* in a frame */
+	bool busy() const { return n != 0; }
+	/* the frame in progress dropped */
+	void drop() { n = 0; }
+	/* a bit of the frame start() began: GOOD when it ends with a good
+	   CRC (len bits in b), BAD_CRC with a bad one, BAD_LENGTH when its
+	   header gives no length it may have (the frame dropped), NONE
+	   until then */
+	s16 add(s16 x);
+	/* a bit, the sync looked for in them (sr) while not busy(); as
+	   add() */
+	s16 bit(s16 x);
+};
+
+/* MP sequence contents (10.1.3.12/V.34) */
+struct V34Mp {
+	s16 type;
+	s16 rate_ca, rate_ac;   /* maximum data rates, N * 2400 */
+	s16 aux, trellis, nonlinear, expanded, ack;
+	s16 rate_mask;          /* bit 0: 2400 .. bit 13: 33600 */
+	s16 asym;
+	s16 vfc;                /* bit 34 (reserved in V.34): V.FC's data
+				   mode, D-Modem's own */
+	s16 h[6];               /* precoding coefficients (type 1) */
+
+	s16 build(unsigned char *b) const;
+	s16 parse(const unsigned char *b, s16 len);
+};
+
+/*
+ *    data mode (v34_data.cpp)
+ */
+#define V34_MAX_RINGS   18
+#define V34_G2_LEN      (2 * V34_MAX_RINGS - 1)
+#define V34_G4_LEN      (4 * V34_MAX_RINGS - 3)
+#define V34_Z8_LEN      (8 * V34_MAX_RINGS - 6)
+#define V34_MAX_B       80
+
+struct V34Precoder;
+
+struct V34Params {
+	s32 rate;               /* bit/s */
+	s16 b;                  /* bits in a high mapping frame */
+	s16 K, q, M;            /* shell mapping bits, uncoded bits, rings */
+	s16 J, P, r;            /* data frames per superframe, mapping frames
+				   per data frame, high frames among them */
+	s16 aux, W;             /* the auxiliary channel is on: its bits per
+				   data frame */
+	float g;                /* half the point spacing, in units of the
+				   training points */
+	s16 states;             /* of the trellis code: 16, 32 or 64 */
+	s16 h[6];               /* precoding coefficients, 14 fractional
+				   bits: h(1) re, im, h(2) re, ... */
+	s16 precode, w;         /* h is not zero; c(n) in multiples of
+				   2^w */
+	float theta;            /* non-linear encoder (9.7/V.34): 0 or
+				   0.3125 (the receiver undoes it) */
+	float nl_gain;          /* after it: the power without it */
+	double pw_;             /* mean power of the points (integers) */
+	u64 g2[V34_G2_LEN], g4[V34_G4_LEN], z8[V34_Z8_LEN];
+	/* V.FC's data mode instead (vfc_data.cpp): b bits in a long
+	   frame, K = 16 + vfc_k of them shell mapped, the short frames'
+	   pattern (bit 1: one bit short; vfc_pat, then each cycle of it
+	   from the low bit), states 8 or 32 */
+	s16 vfc, vfc_k, vfc_pat;
+
+	s16 shell_tables();
+	u64 g2p(s16 i) const;
+	u64 g4p(s16 i) const;
+	double frame_power(s16 k, double theta = 0, double e0 = 1) const;
+	/* the mean power of a frame of k shell mapping bits whose ring m
+	   has the mean power ringp[m] */
+	double shell_power(const double *ringp, s16 k) const;
+	/* V.FC's data mode at symbol rate baud and n * 2400 bit/s (6 to
+	   12), its 8 or 32 state code; -1 when not allowed */
+	s16 vfc_init(s16 baud, s16 n, s16 states_);
+	/* V.FC: the nearest point of each subset to (u, v), in the
+	   constellation's units: its distance squared and index << 3 |
+	   subset (or -1) */
+	void vfc_subsets(float u, float v, float dist[8], s16 pt[8]) const;
+	void set_nonlinear(double theta_);
+	/* n: the primary channel's rate in units of 2400 bit/s, aux: the
+	   auxiliary channel's 200 bit/s on top; returns -1 when not
+	   allowed */
+	s16 init(s16 baud, s16 n, s16 expanded, s16 aux = 0);
+	/* precoding with the coefficients of an MP sequence */
+	void set_precoder(const s16 h_[6]);
+	void precoder_push(V34Precoder *pc, s16 yr, s16 yi) const;
+	void shell_map(u32 r0, s16 m[8]) const;
+	s16 pair_index(s16 x, s16 y) const;
+	u32 shell_demap(const s16 m[8]) const;
+	s16 decide(cplx z, s16 *px, s16 *py) const;
+	void subset_points(float u, float v, float dist[8],
+			   s32 pt[8]) const;
+};
+
+/* the precoder's tap delay line (9.6.2/V.34) */
+struct V34Precoder {
+	s32 x[3][2];            /* x(n - 1) .. x(n - 3), units of 2^-7 */
+	s32 p[2], c[2];         /* p(n) (units of 2^-7) and c(n) */
+
+	s16 c_parity() const;
+};
+
+struct V34DataTx {
+	V34Params p;
+	CoreBits link;          /* the data */
+	V34Aux aux;             /* the auxiliary channel's (p.aux) */
+	s16 sbc;                /* high/low frame switching */
+	s16 abc;                /* auxiliary channel multiplexing */
+	s16 z, state, v0;       /* differential, trellis and sync state */
+	s16 half, pat;          /* 4D symbols in the half data frame, sync
+				   pattern position */
+	V34Precoder pc;
+	cplx sym[8];
+	s16 pos;
+
+	s16 vfc_sh;             /* V.FC: the short frame pattern's state */
+
+	void init(const V34Params *p_);
+	void encode_frame(u32 *scr, s16 tap);
+	void vfc_frame(u32 *scr, s16 tap);
+	cplx symbol(u32 *scr, s16 tap);
+};
+
+
+#define V34_STATES      64      /* at most */
+#define V34_TB          32      /* Viterbi decoding delay, 4D symbols */
+
+/* the trellis code (9.6.3/V.34): the subset label of a 2D point (odd
+   coordinates), the encoder input Y1 | Y2 << 1 | Y3 << 2 | Y4 << 3 of a
+   4D symbol from its two labels, and the next encoder state (16, 32 or 64
+   states; its low bit is Y0) */
+s16 v34_subset_label(s16 x, s16 y);
+s16 v34_conv_in(s16 s0, s16 s1);
+/* the non-linear encoder (9.7/V.34) on a point s in units of the
+   training points (their mean energy 2), and its inverse */
+cplx v34_nonlinear(cplx s, float theta);
+cplx v34_nonlinear_inv(cplx w, float theta);
+s16 v34_trellis_next(s16 states, s16 st, s16 y);
+
+/* the Viterbi decoder of the 4D trellis code (9.6.3/V.34; V.92's PCM
+   upstream codes the same way), TB 4D symbols behind: in, each 2D half's
+   best point in each of its 8 subsets and that point's metric; out, the
+   points of the 4D symbol TB - 1 back on the best path */
+template <s16 TB>
+struct Viterbi4d {
+	float metric[V34_STATES];
+	unsigned char prev[TB][V34_STATES];
+	s32 pa[TB][V34_STATES], pb[TB][V34_STATES];
+	s16 t;
+	s32 n;                  /* symbols decoded (it grows with the call) */
+
+	/* the paths cleared: from any state (start < 0: a receiver turned
+	   by 90, 180 or 270 degrees sees the code sequence of another start
+	   state), or from start alone */
+	void init(s16 start)
+	{
+		for (s16 s = 0; s < V34_STATES; s++)
+			metric[s] = start < 0 || s == start ? 0 : 1e30f;
+		t = n = 0;
+	}
+
+	/* a 4D symbol on a code of states (16, 32 or 64): its halves'
+	   subset metrics da, db and points ca, cb; v0 inverts Y0 (V.34's
+	   superframe sync, 0 else).  1 with out[] the points of the 4D
+	   symbol TB - 1 back, 0 while the paths fill */
+	s16 step(s16 states, s16 v0, const float da[8],
+		 const s32 ca[8], const float db[8],
+		 const s32 cb[8], s32 out[2])
+	{
+		float gm[32], m2[V34_STATES], best;
+		s32 ga[32], gb[32];
+		s16 l0, l1, g, s, y, bs, k, tt = t;
+		/* the 16 state code only uses Y1 and Y2 */
+		s16 ny = states == 16 ? 4 : 16;
+
+		/* the best pair of subsets for each encoder input (Y1 Y2,
+		   or Y1 to Y4) and Y0 */
+		for (g = 0; g < 2 * ny; g++)
+			gm[g] = 1e30f;
+		for (l0 = 0; l0 < 8; l0++)
+			for (l1 = 0; l1 < 8; l1++) {
+				float m = da[l0] + db[l1];
+				g = (v34_conv_in(l0, l1) & (ny - 1)) +
+				    ((l0 ^ l1) & 1) * ny;
+				if (m < gm[g]) {
+					gm[g] = m;
+					ga[g] = ca[l0];
+					gb[g] = cb[l1];
+				}
+			}
+		for (s = 0; s < states; s++)
+			m2[s] = 1e30f;
+		for (s = 0; s < states; s++) {
+			/* U0 = Y0 ^ V0 (no precoding: C0 = 0) */
+			s16 y0 = (s ^ v0) & 1;
+			if (metric[s] >= 1e29f)
+				continue;
+			for (y = 0; y < ny; y++) {
+				s16 ns = v34_trellis_next(states, s, y);
+				float m = metric[s] + gm[y + y0 * ny];
+				if (m < m2[ns]) {
+					m2[ns] = m;
+					prev[tt][ns] =
+						static_cast<unsigned char>(s);
+					pa[tt][ns] = ga[y + y0 * ny];
+					pb[tt][ns] = gb[y + y0 * ny];
+				}
+			}
+		}
+		best = m2[0];
+		bs = 0;
+		for (s = 1; s < states; s++)
+			if (m2[s] < best) {
+				best = m2[s];
+				bs = s;
+			}
+		for (s = 0; s < states; s++)
+			metric[s] = m2[s] - best;
+
+		t = (tt + 1) % TB;
+		if (++n < TB)
+			return 0;
+		/* trace back from the best state to the oldest symbol kept */
+		s = bs;
+		for (k = 0; k < TB - 1; k++) {
+			s = prev[tt][s];
+			tt = (tt + TB - 1) % TB;
+		}
+		out[0] = pa[tt][s];
+		out[1] = pb[tt][s];
+		return 1;
+	}
+
+	/* the 4D symbols not yet out (up to TB - 1, fewer while the paths
+	   were still filling), on the best path, oldest first, into out;
+	   how many.  For a transmitter's encoder that starts anew (V.92's
+	   B1u in a fast parameter exchange): then init(0) */
+	s16 flush(s32 (*out)[2])
+	{
+		s16 m = static_cast<s16>(n < TB ? n : TB - 1), k, s, bs = 0,
+		    tt = static_cast<s16>((t + TB - 1) % TB);
+		for (s = 1; s < V34_STATES; s++)
+			if (metric[s] < metric[bs])
+				bs = s;
+		s = bs;
+		for (k = m - 1; k >= 0; k--) {
+			out[k][0] = pa[tt][s];
+			out[k][1] = pb[tt][s];
+			s = prev[tt][s];
+			tt = static_cast<s16>((tt + TB - 1) % TB);
+		}
+		return m;
+	}
+};
+
+/* V.FC's 2D trellis code (vfc_data.cpp): the subset of a symbol from
+   the encoder state's low bit and the quadrant z, and the next state
+   (states 8 or 32; the state has 5 bits either way) */
+s16 vfc_subset(s16 st, s16 z);
+/* the most V.FC sends at symbol rate baud, in 2400 bit/s */
+s16 vfc_max_n(s16 baud);
+s16 vfc_next(s16 states, s16 st, s16 z);
+
+/* its Viterbi decoder, TB symbols behind: in, each subset's best point
+   (index << 3 | subset, or -1) and its metric; out, z << 9 | index of
+   the symbol TB - 1 back on the best path */
+template <s16 TB>
+struct VfcViterbi {
+	float metric[32];
+	unsigned char prev[TB][32];
+	s16 got[TB][32];
+	s16 t;
+	s32 n;
+
+	/* from any state: a receiver turned by a quarter turn sees another
+	   start state's code sequence */
+	void init()
+	{
+		for (float &m : metric)
+			m = 0;
+		t = n = 0;
+	}
+
+	/* 1 with *out the symbol TB - 1 back, 0 while the paths fill */
+	s16 step(s16 states, const float d[8], const s16 pt[8], s16 *out)
+	{
+		float m2[32], best;
+		s16 s, z, bs, k, tt = t;
+
+		for (s = 0; s < 32; s++)
+			m2[s] = 1e30f;
+		for (s = 0; s < 32; s++) {
+			if (metric[s] >= 1e29f)
+				continue;
+			for (z = 0; z < 4; z++) {
+				s16 c = vfc_subset(s, z),
+				    ns = vfc_next(states, s, z);
+				float m = metric[s] + d[c];
+				if (pt[c] >= 0 && m < m2[ns]) {
+					m2[ns] = m;
+					prev[tt][ns] =
+						static_cast<unsigned char>(s);
+					got[tt][ns] = static_cast<s16>(
+						z << 9 | pt[c] >> 3);
+				}
+			}
+		}
+		best = m2[0];
+		bs = 0;
+		for (s = 1; s < 32; s++)
+			if (m2[s] < best) {
+				best = m2[s];
+				bs = s;
+			}
+		for (s = 0; s < 32; s++)
+			metric[s] = m2[s] - best;
+		t = (tt + 1) % TB;
+		if (++n < TB)
+			return 0;
+		s = bs;
+		for (k = 0; k < TB - 1; k++) {
+			s = prev[tt][s];
+			tt = (tt + TB - 1) % TB;
+		}
+		*out = got[tt][s];
+		return 1;
+	}
+};
+
+struct V34DataRx {
+	V34Params p;
+	CoreBits link;          /* the data */
+	V34Aux aux;             /* the auxiliary channel's (p.aux) */
+	s16 sbc, z;
+	s16 abc;                /* auxiliary channel multiplexing */
+	s16 e[8];               /* rotation << 9 | point index */
+	s16 pos;
+	Viterbi4d<V34_TB> vit;
+	s16 half, pat, v0;      /* superframe inversions, as the transmitter */
+	s16 half2;              /* the first 2D symbol of a 4D one is in: */
+	float da[8];
+	s32 ca[8];
+	V34Precoder pc; /* the receiver's copy of the precoder */
+	VfcViterbi<V34_TB> vvit; /* V.FC: its decoder, the short frame */
+	s16 vfc_sh;             /* pattern's state; e[]: z << 9 | index */
+
+	void viterbi_init();
+	void init(const V34Params *p_);
+	void decode_frame(u32 *scr, s16 tap);
+	void vfc_decode(u32 *scr, s16 tap);
+	cplx vfc_symbol(cplx z_, u32 *scr, s16 tap);
+	void point(s32 pt, u32 *scr, s16 tap);
+	cplx symbol(cplx z_, u32 *scr, s16 tap);
+};
+
+
+/*
+ *    primary channel transmitter (v34_modem.cpp)
+ */
+enum v34_txseg {
+	V34_TX_SILENCE,
+	V34_TX_S,
+	V34_TX_SBAR,
+	V34_TX_PP,
+	V34_TX_TRN,
+	V34_TX_J,
+	V34_TX_JP,
+	V34_TX_MP,
+	V34_TX_JA,      /* V.90's analogue modem: Ja, the DIL descriptor in
+			   bits (repeated) */
+	V34_TX_CP,      /* V.90's analogue modem: CP frames (repeated), the
+			   next one or E after a whole frame */
+	V34_TX_E,
+	V34_TX_DATA,
+};
+
+/* pre-emphasis (5.4/V.34): the filters of indices 1 to 10, linear phase
+   FIRs on the line samples at 9600 Hz */
+#define V34_PE_TAPS     47
+#define V34_PE_MAX      10
+/* the template's magnitude (dB) of filter index (0 to 10) at the
+   normalized frequency v = f / S (Figures 1 and 2, Tables 3 and 4/V.34);
+   0 at v = 0 */
+double v34_preemph_db(s16 index, double v);
+/* the taps of filter index at symbol rate baud on its low or high
+   carrier, at the signal's power of no pre-emphasis; 0, or -1 when there
+   is no filter (index 0, or out of range) */
+s16 v34_preemph_design(s16 index, s16 baud, s16 high,
+		       float h[V34_PE_TAPS]);
+
+struct V34Tx {
+	QamTx qam;
+	s16 baud;
+	s16 high;
+	/* pre-emphasis: the remote's index (0: none), the filter's taps
+	   and its last inputs */
+	s16 preemph;
+	float pe_h[V34_PE_TAPS], pe_x[V34_PE_TAPS];
+	s16 pe_pos;
+	u32 scr;
+	s16 tap;
+	enum v34_txseg seg;
+	s32 n;                  /* symbols sent in this segment */
+	s16 idx;                /* last training point, for differential coding */
+	s16 s_odd;              /* S-bar after an S of odd length */
+	s16 trn16;              /* phase 4 TRN, MP and E of 16 points (the
+				   remote's J asked for them) */
+	/* K56flex's analogue modem: J of 24 bits (12 symbols), jword's 16
+	   (0: V.34's 4 point J) and the robbed-bit octet j_rbs */
+	s16 j24;
+	u16 jword;
+	unsigned char j_rbs;
+	unsigned char bits[2800];       /* MP, or Ja (V90_JA_MAX) */
+	s16 nbits, pos;
+	V34Mp mp;       /* the MP we send */
+	s16 mp_sent;            /* complete MP / MP' sequences sent */
+	s16 ack_mp;             /* set the acknowledge bit from the next MP on */
+	/* x2's client: the MP is a record of these 4 words (x2.h), the
+	   acknowledge bit word 0's bit 15, and 2 zeros after it */
+	s16 x2;
+	u16 x2_w[4];
+	/* CP: the frame to send from the end of the current one on (0
+	   bits: the same again), whole frames of it sent, E instead */
+	unsigned char cp_next[1024];
+	s16 cp_next_n;
+	s32 cp_frames;
+	s16 cp_to_e;
+	V34DataTx dtx;     /* data mode, when data_on */
+	s16 data_on;
+
+	s16 dibit(s16 b0, s16 b1);
+	void init(s16 baud_, s16 high, s16 caller);
+	/* pre-emphasis filter index (5.4/V.34) from the next sample on */
+	void set_preemph(s16 index);
+	void segment(enum v34_txseg seg_);
+	void start_data(const V34Params *p, CoreBits link, V34Aux aux = {});
+	float sample();
+};
+
+/*
+ *    primary channel receiver
+ */
+enum v34_rxstage {
+	V34_RX_IDLE,            /* waiting for S */
+	V34_RX_S,               /* in S, waiting for S-bar */
+	V34_RX_SBAR,
+	V34_RX_PP,
+	V34_RX_TRN,             /* trained on the 4 point signals */
+	V34_RX_DATA,
+};
+
+/* V.90: the DIL descriptor of Ja (Table 12/V.90) */
+struct V90Dil {
+	s16 n, lsp, ltp;
+	unsigned char sp[128], tp[128];
+	s16 h[8], ref[8];
+	unsigned char ucode[255];
+
+	s16 parse(const unsigned char *b, s16 len);
+	/* the descriptor's bits into b (the analogue modem's Ja): how
+	   many (even) */
+	s16 build(unsigned char *b) const;
+};
+
+typedef struct { double re, im; } lscplx;
+
+struct V34Rx {
+	QamRx qam;
+	s16 baud;
+	s16 tap;                /* the remote's scrambler */
+	s16 phase4;             /* the next S starts phase 4 (no PP) */
+	s16 hdx;                /* half-duplex: PP after each S-bar, and
+				   in a resynchronization (12.5/V.34, data
+				   set up) data straight after it */
+	s16 sbar_run;           /* (half-duplex) reversed symbols in a row */
+	enum v34_rxstage stage;
+	s32 n;                  /* symbols in this stage */
+	s32 sym;
+	cplx z1, z2;            /* the last symbols, for S detection */
+	float s_score, sbar_score;
+	s16 s_count;
+	s16 on;                 /* signal present */
+	float mse;
+	float sig;              /* data mode: the points' power, in the
+				   units of mse (its SNR: sig / mse) */
+	float ref_power;        /* input power when trained */
+	cplx good_eq[QAM_MAX_EQ];       /* the equalizer at its best */
+	cplx pp_buf[48];        /* the first PP symbols, for the alignment */
+	s16 pp_off;
+	s16 have_good;
+	s16 timing_fixed;       /* the timing follows the equalizer */
+	float c0, t_freq;       /* trained equalizer delay, clock offset */
+	std::vector<lscplx> ls_r, ls_p; /* least squares training */
+	s16 phase4_ls, have_ls;
+	float ls_d;             /* delay of the last solution */
+	s32 ls_sym;             /* at this symbol */
+	s32 ls_n;               /* TRN symbols */
+	float x_ref;            /* equalizer input energy when trained */
+	/* differential decoder for J, MP and E */
+	s16 idx;
+	u32 scr;
+	u32 sr;                 /* last decoded bits, newest in bit 0 */
+	s16 j_count, ev_j, ev_jp, ev_s, ev_e;
+	/* the bits decoded; the last J's (it repeats every 16 bits: two in
+	   a row are J, and J' right after one; TRN's random bits matched it
+	   now and then) */
+	s32 bit_n = 0, j_last = 0;
+	u32 j_word = 0;
+	s16 j16;                /* the remote asked for 16 point TRN */
+	s16 j24;                /* K56flex: J every 24 bits, its third
+				   octet (j_rbs) the line's robbed bits */
+	u16 j_rbs;
+	s16 trn16;              /* K56flex: the remote's TRN, MP and E of
+				   16 points after its J' (our Js asked) */
+	s16 i16, q16;           /* the 16 point decision's turn and
+				   quarter point */
+	s16 x2;                 /* x2's client: its MP is a record of 4
+				   words (x2.h) */
+	u16 x2_w[4];            /* the last good one's */
+	s16 jword;
+	unsigned char mpbits[200];
+	/* V.90 digital modem: Ja carries the DIL descriptor */
+	s16 v90, ev_ja;
+	s16 sbar_count;         /* S to S-bar transitions seen */
+	s16 s_in_trn;           /* V.90: S may follow TRN directly (the
+				   analogue modem's TRN1a during DIL) */
+	/* and CP in phase 4 */
+	s16 ev_cpt, ev_cp, ev_cpack;
+	s16 cp_count;           /* good CP frames (not CPt) so far */
+	s16 cp_silence;         /* the last one asked for silence (CPs) */
+	unsigned char cpraw[1800];      /* the last good CP frame */
+	std::unique_ptr<SyncFrames> fr; /* Ja, then CP (set_v90()) */
+	V90Dil dil;
+	s16 mp_n, mp_len;       /* collecting an MP frame */
+	s16 ones;               /* ones since the end of the last MP frame */
+	s16 after_mp;
+	s16 x2_e_n, x2_e_ones;  /* x2: bits and ones since the last MP
+				   frame (E through a burst) */
+	s16 ev_mp;
+	V34Mp mp;       /* the remote's MP */
+	s32 mp_end;             /* symbol of the end of the last MP frame */
+	V34DataRx drx;     /* data mode, when data_on */
+	cplx last_d[3];         /* the last symbols before data mode */
+	double err_r[8];        /* error autocorrelation, lags 0 to 3 */
+	cplx err_h[3];
+	s32 err_n;
+	s16 data_on;
+	/* non-linear decoding (9.7/V.34, drx.p.theta): the decoder's last
+	   outputs x(n - 1) .. x(n - 3) and the precoder's p(n) from them */
+	cplx nl_x[3], nl_p;
+	cplx nl_decode(cplx z);
+	cplx nl_target(cplx d) const;
+	/* rate renegotiation (11.6/V.34): the remote's S in data mode */
+	s16 ev_reneg;
+	float mse_mid, mse_old; /* data mode mse 64 and 128 symbols ago */
+
+	s16 init(s16 baud_, s16 high, s16 caller);
+	s16 set_v90();
+	void release();
+	void set_stage(enum v34_rxstage s);
+	void restart();
+	void frame_start();
+	void ja_bit(s16 bit);
+	void cp_bit(s16 bit);
+	void got_bit(s16 bit);
+	void diff_decode(cplx z);
+	cplx nearest16(cplx z);
+	void pp_align();
+	float eq_delay() const;
+	void timing_fix();
+	void ls_collect(cplx d);
+	s16 ls_solve();
+	void ls_window(cplx d, s32 start);
+	void ls_train(cplx d);
+	void timing_dd(cplx d);
+	s16 level_ok();
+	void precode_eq(const V34Params *p);
+	void reneg_s();
+	void err_collect(cplx e);
+	cplx precode_start(cplx z);
+	void symbol();
+	float precoder(s16 h[6]) const;
+	/* clears the error autocorrelation that precoder() works from */
+	void err_reset()
+	{
+		zero(err_r);
+		zero(err_h);
+		err_n = 0;
+	}
+	void start_data(const V34Params *p, CoreBits link, V34Aux aux = {});
+	void sample(float x);
+};
+
+
+/*
+ *    half-duplex: the control channel (10.2.4/V.34, v34_cc.cpp), 600
+ *    symbols/s at 1200 bit/s both ways at once, the caller on 1200 Hz,
+ *    the answerer on 2400 Hz with an 1800 Hz guard tone
+ */
+enum v34_ccseg {
+	V34CC_SILENCE,
+	V34CC_PPH,      /* 32 symbols (10.2.4.5/V.34) */
+	V34CC_ALT,      /* scrambled 0 1 alternations, the scrambler from 0 */
+	V34CC_MPH,      /* MPh again and again, E after the one sent when
+			   mp_to_e is set */
+	V34CC_E,        /* 20 scrambled ones, then data */
+	V34CC_DATA,
+	V34CC_SH,       /* Sh, then S-bar h (10.2.3.3/V.34) */
+	V34CC_SHBAR,
+	V34CC_AC,
+	V34CC_ONES,     /* scrambled ones: the turn-off */
+};
+
+struct V34CcTx {
+	QamTx qam;
+	Osc guard;              /* the answerer's 1800 Hz guard tone */
+	float guard_amp;
+	u32 scr;
+	s16 tap;
+	s16 z;                  /* the differential encoder's state */
+	enum v34_ccseg seg;
+	s32 n;                  /* symbols of the segment sent */
+	V34Mp mp;               /* the MPh we send */
+	unsigned char bits[188];
+	s16 nbits, pos;
+	s16 mp_sent;            /* whole MPh sequences sent */
+	s16 mp_to_e;
+	CoreBits link;          /* the data */
+
+	/* silent, the caller's or the answerer's */
+	void init(s16 caller);
+	/* the next segment, from its next symbol */
+	void segment(enum v34_ccseg s);
+	/* the next symbol of the segment */
+	cplx symbol();
+	/* the next line sample, at 9600 Hz */
+	float sample();
+};
+
+#define V34CC_HIST      32      /* phase steps kept, for the signals */
+
+struct V34CcRx {
+	QamRx qam;
+	s16 tap;                /* the remote's scrambler */
+	u32 scr;
+	s16 q;                  /* the last symbol's quarter turns */
+	unsigned char steps[V34CC_HIST];        /* between symbols, the
+						   newest at steps[0] */
+	s16 nsteps;
+	s16 on;                 /* the remote's signal is there */
+	s16 hold;               /* the line goes by (the primary channel's
+				   turn): the symbol timing kept, nothing
+				   else */
+	s16 ended;              /* the remote's signal went after E:
+				   nothing taken (the primary channel's
+				   signal is not ours) until resync() */
+	float pin;              /* the power in the band (fast) */
+	float level;            /* and its level when there (slow) */
+	s32 sym;
+	float mse;
+	/* what came: PPh, Sh then S-bar h, AC, an MPh, E */
+	s16 ev_pph, ev_shbar, ev_ac, ev_mp, ev_e;
+	s16 decoding;           /* bits from the symbols (after PPh or Sh) */
+	s16 data_on;            /* E is in: the bits go to link */
+	unsigned char mpbits[188];
+	s16 mp_n, mp_len, ones;
+	u32 sr;                 /* the last bits, the newest in bit 0 */
+	V34Mp mp;               /* the remote's */
+	CoreBits link;
+
+	/* the remote's (we are the caller: the answerer's) channel; -1
+	   when out of memory */
+	s16 init(s16 caller);
+	void release();
+	/* wait for PPh or Sh again, the equalizer and the carrier kept */
+	void resync();
+	void bit(s16 b);
+	void symbol();
+	void sample(float x);
+};
+
+/* V.34 half-duplex (clause 12/V.34) for a fax machine (T.30 Annex F):
+   V.8 with a fax call's CM (T.30 sending or polling, V.34 half-duplex
+   alone), phase 2's probing one way, the source's training, then the
+   control channel, and the primary channel from the source whenever it
+   asks for it (v34_hdx_primary()).  Its bits and what happens go to
+   the host */
+struct V34HdxHost {
+	void *ctx;
+	/* the next bit to send: on the control channel (primary 0), or on
+	   the primary channel, -1 at its end */
+	s16 (*get_bit)(void *ctx, s16 primary);
+	void (*put_bit)(void *ctx, s16 primary, s16 bit);
+	void (*event)(void *ctx, s16 ev);       /* enum v34hdx_event */
+};
+
+enum v34hdx_event {
+	V34HDX_CC_UP,           /* the control channel carries data */
+	V34HDX_PRIMARY_UP,      /* the primary channel does (both sides) */
+	V34HDX_PRIMARY_DOWN,    /* and has stopped */
+};
+
+struct V34Hdx;
+/* a half-duplex modem calling or answering on modem m (its S registers;
+   NULL: none), at srate (9600, or 8000); sending: a caller's CM says
+   it sends the document (else it polls).  NULL when it can't start */
+V34Hdx *v34_hdx_create(struct modem *m, s16 caller, s16 sending,
+		       s32 srate, const V34HdxHost *host);
+/* n samples in and out: DPSTAT_OK, DPSTAT_CONNECT once the control
+   channel is up, DPSTAT_ERROR when it fails */
+s16 v34_hdx_process(V34Hdx *h, s16 *in, s16 *out, s32 n);
+/* the source: the primary channel from now on, until its get_bit()
+   says -1; then the control channel again */
+void v34_hdx_primary(V34Hdx *h);
+/* the primary channel's rates between minp and maxp * 2400 bit/s (0:
+   any), before V.8 */
+void v34_hdx_rates(V34Hdx *h, s16 maxp, s16 minp);
+/* V.8 chose V.34 half-duplex (both have it) */
+s16 v34_hdx_on(const V34Hdx *h);
+/* we are the source (once V.8 is over) */
+s16 v34_hdx_source(const V34Hdx *h);
+/* the primary channel's rate, bit/s (0 until it is known) */
+s32 v34_hdx_rate(const V34Hdx *h);
+void v34_hdx_free(V34Hdx *h);
+
+
+} // namespace dsp
+
+#endif /* __V34_H__ */
