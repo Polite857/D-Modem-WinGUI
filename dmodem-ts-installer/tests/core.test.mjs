@@ -11,18 +11,21 @@ let core;
 let c2;
 let net;
 let audioMon;
+let v220;
 before(async () => {
   await build({ entryPoints: ['src/config.ts'], bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-config.cjs', logLevel: 'silent' });
   await build({ entryPoints: ['src/core.ts'], bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-core.cjs', logLevel: 'silent' });
   await build({ entryPoints: ['src/com2com.ts'], bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-com2com.cjs', logLevel: 'silent' });
   await build({ entryPoints: ['src/netpath.ts'], bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-netpath.cjs', logLevel: 'silent' });
   await build({ entryPoints: ['src/audio-monitor.ts'], bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-audio-monitor.cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/core.ts'; export { initUiLang, setUiLang } from './src/i18n.ts'; export { legacyCom2ComProbeScript } from './src/legacy-probes.ts';", resolveDir: '.', loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', target: 'node26', outfile: 'out/test-v220.cjs', logLevel: 'silent' });
   const require = createRequire(import.meta.url);
   cfg = require('../out/test-config.cjs');
   core = require('../out/test-core.cjs');
   c2 = require('../out/test-com2com.cjs');
   net = require('../out/test-netpath.cjs');
   audioMon = require('../out/test-audio-monitor.cjs');
+  v220 = require('../out/test-v220.cjs');
 });
 
 function sample() {
@@ -142,29 +145,56 @@ test('日志文件尾读取同样再次脱敏；使用说明不含密码', () =>
     const readmeEn = core.buildReadmeEn(c);
     assert.equal(readmeEn.includes(c.password), false);
     assert.ok(readmeEn.includes('Node Legacy v24.24.0'));
-    assert.ok(readmeEn.includes('Windows 7 and Windows XP are not supported'));
-    assert.ok(readmeEn.includes('Windows 8 / 8.1 / 10 / 11'));
-    assert.ok(readme.includes('Windows 7 与 Windows XP 不受支持'));
-    assert.ok(readme.includes('Windows 8 / 8.1 / 10 / 11'));
+    assert.ok(readmeEn.includes('Windows Vista SP2 or later x64'));
+    assert.ok(readmeEn.includes('Windows XP SP2 or'));
+    assert.ok(readmeEn.includes('D-Modem-Setup-NoNode-x64.exe'));
+    assert.ok(readme.includes('Windows XP SP2 及以上 32 位 Windows'));
+    assert.ok(readme.includes('D-Modem-Setup-NoNode-x64.exe'));
+    assert.ok(readme.includes('v2.2.0 更新'));
+    assert.ok(readmeEn.includes('v2.2.0 changes'));
     assert.ok(readmeEn.includes('ATD07623453409-703'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('v2.1.1 Windows 支持门槛：Windows 8+ 通过，Windows 7 与 XP 被拒绝', () => {
-  assert.equal(core.windowsReleaseSupported('5.1.2600'), false);
-  assert.equal(core.windowsReleaseSupported('6.0.6002'), false);
-  assert.equal(core.windowsReleaseSupported('6.1.7600'), false);
-  assert.equal(core.windowsReleaseSupported('6.1.7601'), false);
-  assert.equal(core.windowsReleaseSupported('6.2.9200'), true);
-  assert.equal(core.windowsReleaseSupported('6.3.9600'), true);
-  assert.equal(core.windowsReleaseSupported('10.0.10240'), true);
-  assert.equal(core.windowsReleaseSupported('10.0.19045'), true);
-  assert.equal(core.windowsReleaseSupported('10.0.22631'), true);
+test('v2.2.0 Windows 支持门槛：x64 → Vista SP2+；x86 → XP SP2+ 及之后的 32 位 Windows', () => {
+  // x64
+  assert.equal(core.windowsReleaseSupported('5.1.2600', 'x64'), false);
+  assert.equal(core.windowsReleaseSupported('5.2.3790', 'x64'), false);
+  assert.equal(core.windowsReleaseSupported('6.0.6001', 'x64'), false);
+  assert.equal(core.windowsReleaseSupported('6.0.6002', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('6.1.7601', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('6.2.9200', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('6.3.9600', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.10240', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.19045', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.22000', 'x64'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.22631', 'x64'), true);
+  // x86
+  assert.equal(core.windowsReleaseSupported('5.0.2195', 'ia32'), false);
+  assert.equal(core.windowsReleaseSupported('5.1.2600', 'ia32'), true);
+  assert.equal(core.windowsReleaseSupported('5.2.3790', 'ia32'), false);
+  assert.equal(core.windowsReleaseSupported('6.0.6000', 'ia32'), true);
+  assert.equal(core.windowsReleaseSupported('6.1.7601', 'ia32'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.19045', 'ia32'), true);
+  assert.equal(core.windowsReleaseSupported('10.0.19045', 'arm64'), false);
+  // XP 的 build 号恒为 2600：SP2+ 由 CSDVersion 判断。
+  assert.equal(core.windowsXpServicePackSupported('Service Pack 2'), true);
+  assert.equal(core.windowsXpServicePackSupported('Service Pack 3'), true);
+  assert.equal(core.windowsXpServicePackSupported('Service Pack 1'), false);
+  assert.equal(core.windowsXpServicePackSupported(''), false);
+  assert.equal(core.windowsReleaseName('5.1.2600'), 'Windows XP');
+  assert.equal(core.windowsReleaseName('5.2.3790'), 'Windows XP x64');
+  assert.equal(core.windowsReleaseName('6.0.6002'), 'Windows Vista');
+  assert.equal(core.windowsReleaseName('6.1.7601'), 'Windows 7');
   assert.equal(core.windowsReleaseName('6.2.9200'), 'Windows 8 / 8.1');
   assert.equal(core.windowsReleaseName('6.3.9600'), 'Windows 8 / 8.1');
   assert.equal(core.windowsReleaseName('10.0.19045'), 'Windows 10');
   assert.equal(core.windowsReleaseName('10.0.22000'), 'Windows 11');
   assert.equal(core.windowsReleaseName('10.0.22631'), 'Windows 11');
-  assert.equal(core.windowsReleaseName('6.1.7601'), 'Windows 7');
+  // 旧系统（Vista/7）与 32 位版本走 PowerShell 2.0 兼容探测；Win8+ x64 用现代脚本。
+  assert.equal(core.windowsNeedsLegacyProbes('6.0.6002', 'x64'), true);
+  assert.equal(core.windowsNeedsLegacyProbes('6.1.7601', 'x64'), true);
+  assert.equal(core.windowsNeedsLegacyProbes('6.2.9200', 'x64'), false);
+  assert.equal(core.windowsNeedsLegacyProbes('10.0.19045', 'ia32'), true);
 });
 
 test('dmodemd 在前 180ms 内快速退出时监督进程收敛为 stopped，不会卡在 starting', async () => {
@@ -560,4 +590,66 @@ test('v2.0.4：监听 UDP 包校验：648 字节 DMON 头 + 640 字节立体声 
   assert.equal(audioMon.monitorPacketPcm(Buffer.alloc(647)), null);
   const wrongMagic = Buffer.from(pkt); wrongMagic[0] = 0x58;
   assert.equal(audioMon.monitorPacketPcm(wrongMagic), null);
+});
+
+test('v2.2.0 com2com 双架构负载：x64 WHCP 9 文件 / x86 i386 CyberCircuits 7 文件（哈希与 manifest 一致）', () => {
+  const nf = createRequire(import.meta.url)('node:fs');
+  const nodeCrypto = createRequire(import.meta.url)('node:crypto');
+  const h = (b) => nodeCrypto.createHash('sha256').update(b).digest('hex');
+  assert.equal(Object.keys(c2.COM2COM_FILES).length, 9);
+  assert.equal(Object.keys(c2.COM2COM_XP_FILES).length, 7);
+  assert.equal(c2.com2comExpectedSigner('x64'), 'Microsoft Windows Hardware Compatibility Publisher');
+  assert.equal(c2.com2comExpectedSigner('ia32'), 'CyberCircuits');
+  for (const [name, meta] of Object.entries(c2.COM2COM_XP_FILES)) {
+    const b = c2.com2comAsset(name, 'ia32');
+    assert.equal(b.length, meta.bytes, name);
+    assert.equal(h(b), meta.sha256, name);
+  }
+  for (const [name, meta] of Object.entries(c2.COM2COM_FILES)) assert.equal(h(c2.com2comAsset(name, 'x64')), meta.sha256, name);
+  // x86 dmodemd 与 XP koffi 的哈希和 core 常量一致
+  const dx = nf.readFileSync(new URL('../payload/dmodemd-x86.exe', import.meta.url));
+  assert.equal(h(dx), core.EXPECTED_DMODEM_SHA256_X86);
+  assert.equal(core.expectedDmodemdSha256('ia32'), core.EXPECTED_DMODEM_SHA256_X86);
+  assert.equal(core.expectedDmodemdSha256('x64'), core.EXPECTED_DMODEM_SHA256_X64);
+  const kx = nf.readFileSync(new URL('../vendor/koffi-xp/koffi.node', import.meta.url));
+  assert.equal(h(kx), '55f962c7c29b3b2621e63849c34e69d59090fcaed5144da7ae7aa8e61c1746fc');
+});
+
+test('v2.2.0 旧系统探测脚本为 PowerShell 2.0 兼容实现；Win8+ x64 仍用现代脚本', () => {
+  const legacyCom = c2.com2comProbeScriptFor('ia32', '5.1.2600');
+  const legacyNet = net.netProbeScriptFor('ia32', '5.1.2600');
+  const banned = ['Get-CimInstance', 'Get-PnpDevice', 'Get-PnpDeviceProperty', 'ConvertTo-Json', 'ConvertFrom-Json', '-Directory', 'Get-NetAdapter', 'Get-NetRoute', 'Get-NetIPAddress', '[ordered]'];
+  for (const script of [legacyCom, legacyNet]) for (const b of banned) assert.equal(script.includes(b), false, 'PS2 不支持的写法: ' + b);
+  assert.ok(legacyCom.includes('Get-WmiObject'));
+  assert.ok(legacyCom.includes('CyberCircuits'));
+  assert.ok(legacyNet.includes('Win32_NetworkAdapter') && legacyNet.includes('Win32_IP4RouteTable'));
+  assert.ok(c2.com2comProbeScriptFor('x64', '10.0.19045').includes('Get-CimInstance'));
+  assert.ok(net.netProbeScriptFor('x64', '10.0.19045').includes('Get-NetAdapter'));
+  assert.ok(c2.com2comProbeScriptFor('x64', '6.1.7601').includes('Get-WmiObject'));
+  assert.ok(c2.com2comProbeScriptFor('x64', '6.1.7601').includes('Microsoft Windows Hardware Compatibility Publisher'));
+  assert.ok(net.netProbeScriptFor('x64', '6.0.6002').includes('Win32_IP4RouteTable'));
+});
+
+test('v2.2.0 英文模式下的新增依赖检测项（含签名主体/XP 门槛文案）无残留中文', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dmodem-i18n-deps-'));
+  try {
+    v220.initUiLang('en');
+    const rep = v220.detectDependencies(sample(), dir);
+    const text = v220.formatDependencyReport(rep);
+    assert.equal(text.includes('未On'), false, 'broken mixed-language translation: ' + text);
+    const v220Titles = new Set(['Windows version', 'Processor architecture', 'Secure Boot', 'Desktop shortcut component', 'Windows XP Service Pack', 'com2com driver', 'Driver signature status']);
+    const checked = rep.items.filter((i) => v220Titles.has(i.title));
+    assert.ok(checked.length >= 4, 'expected v2.2.0 detection items');
+    for (const item of checked) {
+      assert.equal(/[\u3400-\u9fff]/.test(item.title + ' ' + item.detail), false, 'English item still contains Chinese: ' + item.title + ' — ' + item.detail);
+    }
+  } finally {
+    v220.setUiLang('zh');
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2.2.0 legacyCom2ComProbeScript 对签名主体中的单引号做 PowerShell 转义', () => {
+  const s = v220.legacyCom2ComProbeScript("O'Brien");
+  assert.ok(s.includes("$expectedSigner = 'O''Brien'"), 'signer literal was not escaped');
 });
