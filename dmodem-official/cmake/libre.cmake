@@ -198,6 +198,16 @@ set(_re_stamp ${_re_prefix}/dmodem-${DMODEM_LIBRE_TAG}-${DMODEM_CRYPTO})
 # with MSVC no typed re_printf() arguments (RE_ARG), whose count of the
 # arguments needs GNU's comma elision (C++, ours, never has them)
 set(_re_cflags "${CMAKE_C_FLAGS}")
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+	# (libre's configure's check_type_size(QOS_FLOWID) fails for 32-bit MinGW:
+	# qos2.h's ULONG and udp.c's own UINT32 typedef differ.  qos2.h is there,
+	# so tell libre its types exist.)
+	string(APPEND _re_cflags " -DHAVE_QOS_FLOWID -DHAVE_PQOS_FLOWID")
+	# (libre builds with _WIN32_WINNT=0x0A00 and would import inet_pton/ntop
+	# from ws2_32.dll - Vista+ exports that Windows XP does not have.  The
+	# forced header lowers _WIN32_WINNT for libre and provides both.)
+	string(APPEND _re_cflags " -include ${CMAKE_CURRENT_LIST_DIR}/xp-socket-compat.h")
+endif()
 if(DMODEM_CRYPTO STREQUAL "mbedtls")
 	string(APPEND _re_cflags " -I${_re_prefix}/include")
 endif()
@@ -252,6 +262,17 @@ if(WIN32)
 	# (its headers choose Winsock's by WIN32; the system libraries its
 	# .pc and Mbed TLS's name)
 	target_compile_definitions(libre INTERFACE WIN32)
-	target_link_libraries(libre INTERFACE qwave iphlpapi wsock32 ws2_32
-		dbghelp bcrypt)
+	# (qwave: Windows Vista+ only.  A Windows XP build (DMODEM_WINNT 0x0501) has no
+	# qwave.dll, so its optional QoS hints are left out; nothing in dmodemd calls it.)
+	set(_dmodem_libre_netlibs iphlpapi wsock32 ws2_32 dbghelp bcrypt)
+	if(DMODEM_WINNT GREATER_EQUAL 0x0600)
+		list(APPEND _dmodem_libre_netlibs qwave)
+	endif()
+	target_link_libraries(libre INTERFACE ${_dmodem_libre_netlibs})
+endif()
+if(WIN32 AND DMODEM_WINNT LESS 0x0600)
+	# (Windows XP has no qwave.dll: the optional QoS functions used by libre's
+	# udp.c are stubbed out in cmake/qos-stubs.c)
+	add_library(dmodem_qos_stubs STATIC ${CMAKE_CURRENT_LIST_DIR}/qos-stubs.c)
+	target_link_libraries(libre INTERFACE dmodem_qos_stubs)
 endif()
