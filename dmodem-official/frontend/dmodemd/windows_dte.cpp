@@ -44,6 +44,20 @@ const DWORD READ_POLL_MS = 5, WRITE_WAIT_MS = 200;
    a pipe that isn't there (yet), in ms */
 const DWORD PIPE_BUFFER = DWORD{64} * 1024, CONNECT_RETRY_MS = 500;
 
+/* CancelIoEx is Windows Vista+ (and the Windows XP SDK headers with
+   _WIN32_WINNT 0x0501 do not declare it).  Resolve it at run time; on XP
+   cancel all pending I/O of that handle with CancelIo instead (the pipe
+   handles here have one overlapped operation at a time). */
+typedef BOOL (WINAPI *DmodemCancelIoExFn)(HANDLE, LPOVERLAPPED);
+BOOL cancel_io_ex(HANDLE h, LPOVERLAPPED ov)
+{
+	static DmodemCancelIoExFn fn = (DmodemCancelIoExFn)GetProcAddress(
+		GetModuleHandleA("kernel32.dll"), "CancelIoEx");
+	if (fn)
+		return fn(h, ov);
+	return CancelIo(h);
+}
+
 /* n octets to the stream socket fd, all of them (it waits) */
 bool send_all(int fd, const char *p, s32 n)
 {
@@ -92,7 +106,13 @@ bool TcpDte::open(const char *spec)
 		return false;
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
+#ifdef AI_NUMERICSERV
 	hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+#else
+	/* (Windows XP's getaddrinfo has no AI_NUMERICSERV, but still takes a
+	   numeric port string) */
+	hints.ai_flags = AI_PASSIVE;
+#endif
 	if (getaddrinfo(host.empty() ? nullptr : host.c_str(), port.c_str(),
 			&hints, &ai) || !ai) {
 		ERR("--tcp %s: no such address\n", spec);
@@ -598,7 +618,7 @@ void PipeDte::wake()
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	if (pipe_)
-		CancelIoEx((HANDLE)pipe_, nullptr);
+		cancel_io_ex((HANDLE)pipe_, nullptr);
 }
 
 /* see windows_dte.h */
@@ -610,7 +630,7 @@ bool PipeDte::finish(void *h, void *ovp, unsigned long *got)
 	BOOL ok;
 
 	if (WaitForMultipleObjects(2, w, FALSE, INFINITE) != WAIT_OBJECT_0)
-		CancelIoEx((HANDLE)h, ov);
+		cancel_io_ex((HANDLE)h, ov);
 	ok = GetOverlappedResult((HANDLE)h, ov, &n, TRUE);
 	if (got)
 		*got = n;
@@ -733,7 +753,7 @@ s32 PipeDte::write(const char *buf, s32 n)
 		if (GetLastError() == ERROR_IO_PENDING) {
 			if (WaitForSingleObject(ov.hEvent, WRITE_WAIT_MS) !=
 			    WAIT_OBJECT_0)
-				CancelIoEx((HANDLE)pipe_, &ov);
+				cancel_io_ex((HANDLE)pipe_, &ov);
 			if (!GetOverlappedResult((HANDLE)pipe_, &ov, &done,
 						 TRUE) &&
 			    GetLastError() != ERROR_OPERATION_ABORTED)
@@ -811,7 +831,7 @@ void DriverDte::wake()
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	if (pipe_)
-		CancelIoEx((HANDLE)pipe_, nullptr);
+		cancel_io_ex((HANDLE)pipe_, nullptr);
 }
 
 /* see windows_dte.h */
@@ -988,7 +1008,7 @@ void DriverDte::serve_driver(void *h)
 	}
 	if (reading || writing) {
 		DWORD n;
-		CancelIoEx((HANDLE)h, nullptr);
+		cancel_io_ex((HANDLE)h, nullptr);
 		if (reading)
 			GetOverlappedResult((HANDLE)h, &rov, &n, TRUE);
 		if (writing)

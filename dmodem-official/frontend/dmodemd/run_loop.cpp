@@ -20,6 +20,16 @@ namespace dmd {
 
 volatile sig_atomic_t RunLoop::running_ = 1;
 
+#ifdef _WIN32
+/* (a named WINAPI function: on 32-bit MinGW a captureless lambda is cdecl
+   and cannot be converted to PHANDLER_ROUTINE, which is __stdcall) */
+static BOOL WINAPI dmodem_console_ctrl(DWORD)
+{
+	RunLoop::stop();
+	return TRUE;
+}
+#endif
+
 /* see run_loop.h */
 void RunLoop::catch_signals()
 {
@@ -28,10 +38,7 @@ void RunLoop::catch_signals()
 #ifdef _WIN32
 	/* (Windows: Ctrl+C, Ctrl+Break, the console closed, the user
 	   logging off or the system shutting down stop it too) */
-	SetConsoleCtrlHandler([](DWORD) -> BOOL {
-		stop();
-		return TRUE;
-	}, TRUE);
+	SetConsoleCtrlHandler(dmodem_console_ctrl, TRUE);
 #endif
 }
 

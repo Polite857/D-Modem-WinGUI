@@ -22,6 +22,7 @@
 #define DMODEMD_PORTABLE_H
 
 #include <cerrno>
+#include <cstring>
 #include <ctime>
 
 #include <fcntl.h>
@@ -34,6 +35,33 @@
 #include <ws2tcpip.h>
 #include <ws2ipdef.h>
 #include <windows.h>
+
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT < 0x0600)
+/* Windows XP's ws2_32 has no inet_pton (Vista+).  WSAStringToAddressA has
+   been there since Windows 2000 and parses numeric IPv4 and IPv6. */
+inline int inet_pton(int af, const char *src, void *dst)
+{
+	if (!src || !dst || (af != AF_INET && af != AF_INET6))
+		return af == AF_INET || af == AF_INET6 ? 0 : -1;
+	char buf[128];
+	if (strlen(src) >= sizeof(buf))
+		return 0;
+	strcpy(buf, src);
+	struct sockaddr_storage ss;
+	int len = sizeof(ss);
+	if (WSAStringToAddressA(buf, af, nullptr,
+			reinterpret_cast<struct sockaddr *>(&ss), &len) != 0)
+		return 0;
+	if (af == AF_INET) {
+		memcpy(dst, &reinterpret_cast<struct sockaddr_in *>(&ss)->sin_addr,
+		       4);
+		return 1;
+	}
+	memcpy(dst, &reinterpret_cast<struct sockaddr_in6 *>(&ss)->sin6_addr,
+	       16);
+	return 1;
+}
+#endif
 
 namespace dmd {
 
