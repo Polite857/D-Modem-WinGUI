@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0 — 2026-12-25
+
+- Three distributions, exact file names: `D-Modem-Setup-x64.exe` (Windows Vista SP2+ x64, bundled Node Legacy v24.24.0 x64 SEA); `D-Modem-Setup-x86.exe` (Windows XP SP2+ x86, bundled Node Legacy v24.24.0 x86 SEA); `D-Modem-Setup-NoNode-x64.exe` (Windows Vista SP2+ x64 native launcher, no bundled Node.js: requires an installed Node.js 20.12+).
+- Windows XP SP2+ x86: com0com 3.0.0.0 i386 CyberCircuits-signed payload (7 files, one shared `com0com.cat`), XP-compatible `koffi.node` rebuilt from Koffi 3.5.1 source, 32-bit `dmodemd.exe` rebuilt with MinGW i686 (PE subsystem 5.01, no Vista+ imports). XP installs the driver with `setupc.exe install` + `update` (no pnputil / DriverStore) and temporarily sets `SuppressNewHWUI`.
+- Windows Vista SP2+ x64: PowerShell 2.0-compatible probe scripts (Get-WmiObject / registry / hand-written JSON) on Vista and 7, pnputil `-i -a` syntax, registry driver-key lookup and a WMI device restart fallback. Windows 8+ x64 keeps the previous modern probes.
+- Windows XP: missing PowerShell is no longer a hard failure for the installer: the desktop shortcut falls back to cscript.exe (VBScript), the installer warns and asks for Windows PowerShell 2.0 (KB968930) for com2com / network probing.
+- Default UI language is English and follows the system language: DMODEM_LANG -> `%LOCALAPPDATA%\D-Modem\ui-lang.txt` -> Windows LCID / registry locale / Intl. Chinese locales (zh-CN / zh-TW / zh-HK / zh-SG / zh-MO ...) -> Simplified Chinese; every other non-empty language, and unknown -> English. Manual English / 中文 and DMODEM_LANG still take priority.
+- New optional `downloads` array in dmodem.json (all three artifacts with size + SHA-256). Default download URL is now `D-Modem-Setup-x64.exe`; the old `D-Modem-Setup.exe` name is not a v2.2.0 release name.
+- The x86 build refuses to run on 64-bit Windows (WOW64) and points to the x64 builds (a 32-bit kernel driver cannot be used there).
+- Keeps all v2.1.1 features (manual language button, DMODEM_LANG, com0com reuse, early-media DTMF, network path switches, T.38 fax, update check).
 ## 2.1.1 — 2026-12-23
 
 - Renamed to D-Modem-WinGUI; English UI + language button + `使用说明-English.txt`.
