@@ -1,0 +1,18 @@
+com0com 3.0.0.0 i386 payload — source-availability statement (GPL-2.0-or-later)
+========================================================================
+
+The seven com0com files in payload/ are distributed unmodified as a separate GPL-2.0-or-later
+program (an aggregate with the AGPL-3.0-only D-Modem-WinGUI installer, not linked into it).
+
+Corresponding source: the upstream com0com 3.0.0.0 source archive
+  https://sourceforge.net/projects/com0com/files/com0com/3.0.0.0/com0com-3.0.0.0.zip
+  SHA-256 6751e911f73980b23cc878a456eb99d1dc6d0603c11c1d3ced109abe1c556380
+a mirror: https://github.com/brakmic/com0com
+
+The same source is available from the D-Modem-WinGUI project on written request
+(https://github.com/Polite857/D-Modem-WinGUI/issues) for at least three years from the
+distribution of this release, in satisfaction of GPLv2 section 3(b).
+
+License: GNU General Public License version 2 or (at your option) any later version.
+Full text: LICENSE-GPL-2.0.txt in this directory; upstream ReadMe is in the original archive.
+Copyright (c) Vyacheslav Frolov and com0com contributors.

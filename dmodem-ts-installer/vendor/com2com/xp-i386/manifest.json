@@ -1,0 +1,30 @@
+{
+  "com0com.sys": {
+    "bytes": 71088,
+    "sha256": "5f6b3f03160cd4a539337c79b44242dfad6095d1752dae94271dd6e20d733c02"
+  },
+  "com0com.cat": {
+    "bytes": 10595,
+    "sha256": "4e7a71c21e867190ed8c02d41bcc224682ca1162eb20193160c6fef21b1a2bad"
+  },
+  "com0com.inf": {
+    "bytes": 3635,
+    "sha256": "d4e49d561800d1dad11dacd803b21d85e04523eb15c85a28cf7c94e5867231ec"
+  },
+  "cncport.inf": {
+    "bytes": 3100,
+    "sha256": "2485cf4073418d6051c16289dab47663c0d6d7fd1b02a1b7f7f4241b97f5a2ed"
+  },
+  "comport.inf": {
+    "bytes": 3182,
+    "sha256": "e901239f3b05a952d2bb63fd9f30b6898521c4e943bbc1d03219cf09ee42a517"
+  },
+  "setupc.exe": {
+    "bytes": 17840,
+    "sha256": "201e3ce5f2fbe501fb8ca125e1874d7d2d757761eb3a86dddaf324704fca7da3"
+  },
+  "setup.dll": {
+    "bytes": 63408,
+    "sha256": "6dd5b57c7236f3c5170eb40825505fc8d1327c7a5098eec8267a3b2b8cec4649"
+  }
+}
