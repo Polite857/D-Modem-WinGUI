@@ -1,0 +1,10 @@
+{
+  "name": "Koffi",
+  "version": "3.5.1",
+  "license": "MIT",
+  "source": "https://registry.npmjs.org/koffi/-/koffi-3.5.1.tgz",
+  "rebuiltFor": "Windows XP x86 / N-API 8",
+  "builder": "i686-w64-mingw32-g++ (w64devkit GCC 16.2.0), _WIN32_WINNT=0x0501",
+  "bytes": 2836554,
+  "sha256": "55f962c7c29b3b2621e63849c34e69d59090fcaed5144da7ae7aa8e61c1746fc"
+}
