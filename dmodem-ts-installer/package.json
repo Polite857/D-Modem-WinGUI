@@ -1,6 +1,6 @@
 {
   "name": "dmodem-ts-installer",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "D-Modem-WinGUI：D-Modem Windows 安装向导与控制面板（TypeScript + Node Legacy SEA + Win32 FFI）",
