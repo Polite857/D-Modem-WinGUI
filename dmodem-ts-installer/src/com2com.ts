@@ -1,10 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as sea from 'node:sea';
 import type { DModemConfig } from './types';
 import { t, translate } from './i18n';
+import { appExecutablePath } from './runtime';
+import { parseWindowsRelease, windowsNeedsLegacyProbes } from './winver';
+import { legacyCom2ComProbeScript } from './legacy-probes';
 
 /**
  * com2com / com0com 3.0.0.0 支持。
@@ -32,6 +36,33 @@ export const COM2COM_FILES: Record<string, { sha256: string; bytes: number }> = 
   'setup.dll': { sha256: 'eaf2da64a93bb65bf27f8c1bcf4d5dd7f0aaaea4e64373dac248146e2912ac02', bytes: 73136 },
 };
 
+/** Windows XP / 32 位专用 com0com 3.0.0.0 i386 签名包（CyberCircuits 签名，7 个文件；3 个 INF 共用 com0com.cat）。 */
+export const COM2COM_XP_FILES: Record<string, { sha256: string; bytes: number }> = {
+  'com0com.sys': { sha256: '5f6b3f03160cd4a539337c79b44242dfad6095d1752dae94271dd6e20d733c02', bytes: 71088 },
+  'com0com.cat': { sha256: '4e7a71c21e867190ed8c02d41bcc224682ca1162eb20193160c6fef21b1a2bad', bytes: 10595 },
+  'com0com.inf': { sha256: 'd4e49d561800d1dad11dacd803b21d85e04523eb15c85a28cf7c94e5867231ec', bytes: 3635 },
+  'cncport.inf': { sha256: '2485cf4073418d6051c16289dab47663c0d6d7fd1b02a1b7f7f4241b97f5a2ed', bytes: 3100 },
+  'comport.inf': { sha256: 'e901239f3b05a952d2bb63fd9f30b6898521c4e943bbc1d03219cf09ee42a517', bytes: 3182 },
+  'setupc.exe': { sha256: '201e3ce5f2fbe501fb8ca125e1874d7d2d757761eb3a86dddaf324704fca7da3', bytes: 17840 },
+  'setup.dll': { sha256: '6dd5b57c7236f3c5170eb40825505fc8d1327c7a5098eec8267a3b2b8cec4649', bytes: 63408 },
+};
+
+export type Com2ComArch = 'x64' | 'ia32';
+
+export function com2comFilesForArch(arch: string = process.arch): Record<string, { sha256: string; bytes: number }> {
+  return arch === 'ia32' ? COM2COM_XP_FILES : COM2COM_FILES;
+}
+
+export function com2comExpectedSigner(arch: string = process.arch): string {
+  return arch === 'ia32' ? 'CyberCircuits' : 'Microsoft Windows Hardware Compatibility Publisher';
+}
+
+/** 按 OS 与架构选择探测脚本：XP/Vista/7（以及 32 位版）用 PowerShell 2.0 兼容脚本，Win8+ x64 用现代脚本。 */
+export function com2comProbeScriptFor(arch: string = process.arch, release: string = os.release()): string {
+  if (windowsNeedsLegacyProbes(release, arch)) return legacyCom2ComProbeScript(com2comExpectedSigner(arch));
+  return COM2COM_PROBE_SCRIPT;
+}
+
 export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -41,9 +72,11 @@ function isSeaApp(): boolean {
 }
 
 /** 开发运行时从 vendor 读取；SEA 成品从内嵌资产读取。 */
-export function com2comAsset(name: string): Buffer {
-  if (!COM2COM_FILES[name]) throw new Error('未知的 com2com 负载文件：' + name);
+export function com2comAsset(name: string, arch: string = process.arch): Buffer {
+  const files = com2comFilesForArch(arch);
+  if (!files[name]) throw new Error('未知的 com2com 负载文件：' + name);
   if (isSeaApp()) return Buffer.from(sea.getRawAsset('com2com/' + name));
+  if (arch === 'ia32') return readFileSync(path.resolve(__dirname, '..', 'vendor', 'com2com', 'xp-i386', 'payload', name));
   return readFileSync(path.resolve(__dirname, '..', 'vendor', 'com2com', 'payload', name));
 }
 
@@ -174,10 +207,11 @@ export function probeCom2Com(timeoutMs = 30000): Com2ComProbe {
   const runner = probeRunner;
   if (!runner) return emptyProbe('未初始化 PowerShell 执行器');
   let last: Com2ComProbe = emptyProbe('com2com 环境探测没有返回结果');
+  const probeScript = com2comProbeScriptFor();
   // 本机安全软件的 AMSI 提供程序偶发崩溃会让 PowerShell 进程异常退出：重试几次再判定失败。
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const r = runner(COM2COM_PROBE_SCRIPT, Math.min(timeoutMs, 25000));
+      const r = runner(probeScript, Math.min(timeoutMs, 25000));
       if (!r.stdout) {
         last = emptyProbe(r.error || r.stderr || 'com2com 环境探测没有返回结果');
       } else {
@@ -224,7 +258,7 @@ export function findAttachedModem(env: Com2ComProbe, peerPort: string): Com2ComP
 /** com2com 本身（驱动/端口）的就绪条件。系统调制解调器绑定与配置另见 modemReadinessProblems。 */
 export function com2comReadinessProblems(env: Com2ComProbe, dtePort: string, peerPort: string): string[] {
   const problems: string[] = [];
-  if (!env.whcpInstalled) problems.push('未检测到 Microsoft WHCP 签名的 com0com 驱动');
+  if (!env.whcpInstalled) problems.push('未检测到已安装的 com0com 驱动（签名/文件校验未通过）');
   if (env.driverState.trim().toLowerCase() !== 'running') problems.push('com0com 驱动服务未运行（当前：' + (env.driverState || '未知') + '）');
   for (const [label, port] of [['DTE', dtePort.trim().toUpperCase()], ['对端', peerPort.trim().toUpperCase()]] as const) {
     const dev = env.ports.find((p) => p.port.toUpperCase() === port);
@@ -309,6 +343,13 @@ export function findOurModem(env: Com2ComProbe): Com2ComProbe['modemAttach'][num
   return env.modemAttach.find((m) => m.friendlyName === 'D-Modem (com2com)');
 }
 
+function signerShortLabel(s?: string): string {
+  const v = (s || '').trim();
+  if (!v) return com2comExpectedSigner();
+  if (v === 'Microsoft Windows Hardware Compatibility Publisher') return 'Microsoft WHCP';
+  return v;
+}
+
 function driverStateText(s: string): string {
   switch (s.toLowerCase()) {
     case 'running': return t('正在运行', 'running');
@@ -321,7 +362,8 @@ function driverStateText(s: string): string {
 export function com2comStatusLines(env: Com2ComProbe, cfg: DModemConfig): string[] {
   const lines: string[] = [];
   if (env.whcpInstalled) {
-    lines.push(t('com2com 驱动：已安装 · com0com ' + COM2COM_VERSION + ' · Microsoft WHCP 签名 · 服务', 'com2com driver: installed · com0com ' + COM2COM_VERSION + ' · Microsoft WHCP signed · service ') + driverStateText(env.driverState));
+    const signerLabel = signerShortLabel(env.whcpSigner);
+    lines.push(t('com2com 驱动：已安装 · com0com ' + COM2COM_VERSION + ' · ' + signerLabel + ' 签名 · 服务', 'com2com driver: installed · com0com ' + COM2COM_VERSION + ' · ' + signerLabel + ' signed · service ') + driverStateText(env.driverState));
   } else {
     lines.push(t('com2com 驱动：未安装或签名不符', 'com2com driver: not installed or signature mismatch') + (env.driverState ? t('（服务', ' (service ') + driverStateText(env.driverState) + t('）', ')') : ''));
   }
@@ -390,7 +432,8 @@ export function stageCom2ComPayload(installDir: string): string {
   const dir = path.resolve(installDir);
   const staging = com2comStageDir(dir);
   mkdirSync(staging, { recursive: true });
-  for (const [name, meta] of Object.entries(COM2COM_FILES)) {
+  const files = com2comFilesForArch();
+  for (const [name, meta] of Object.entries(files)) {
     const bytes = com2comAsset(name);
     if (bytes.length !== meta.bytes || sha256Hex(bytes) !== meta.sha256) throw new Error('内嵌 com2com 负载校验失败：' + name);
     const dest = path.join(staging, name);
@@ -467,9 +510,12 @@ function modemConfigureBody(): string[] {
   return [
     "try {",
     "  if (-not $inst) { throw 'no instance id' }",
-    "  $dk = [string](Get-PnpDeviceProperty -InstanceId $inst -KeyName 'DEVPKEY_Device_Driver' -ErrorAction Stop).Data",
-    "  $kk = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\' + $dk",
     "  $ek = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $inst",
+    "  $dk = ''",
+    "  try { $dk = [string](Get-ItemProperty -LiteralPath $ek -Name Driver -ErrorAction Stop).Driver } catch {}",
+    "  if (-not $dk) { try { $dk = [string](Get-PnpDeviceProperty -InstanceId $inst -KeyName 'DEVPKEY_Device_Driver' -ErrorAction Stop).Data } catch {} }",
+    "  if (-not $dk) { throw 'driver key not found' }",
+    "  $kk = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\' + $dk",
     "  Set-ItemProperty -LiteralPath $kk -Name FriendlyName -Value 'D-Modem (com2com)' -ErrorAction SilentlyContinue",
     "  Set-ItemProperty -LiteralPath $ek -Name FriendlyName -Value 'D-Modem (com2com)' -ErrorAction SilentlyContinue",
     "  Set-ItemProperty -LiteralPath $kk -Name AttachedTo -Value $port -ErrorAction SilentlyContinue",
@@ -484,7 +530,9 @@ function modemConfigureBody(): string[] {
     "  $fv = ($fv -band (-bnot 4) -band (-bnot 8) -band (-bnot 0x3000)) -bor 0x1000",
     "  [Array]::Copy([BitConverter]::GetBytes([uint32]$fv), 0, $dcb, 8, 4)",
     "  Set-ItemProperty -LiteralPath $kk -Name DCB -Value $dcb -Type Binary",
-    "  & pnputil.exe /restart-device $inst | Out-Null",
+    "  $restartOk = $false",
+    "  try { if ([Environment]::OSVersion.Version.Build -ge 9200) { & pnputil.exe /restart-device $inst | Out-Null; if ($LASTEXITCODE -eq 0) { $restartOk = $true } } } catch {}",
+    "  if (-not $restartOk) { try { $pe = Get-WmiObject -Class Win32_PnPEntity | Where-Object { $_.PNPDeviceID -eq $inst } | Select-Object -First 1; if ($pe) { $pe.Disable() | Out-Null; $pe.Enable() | Out-Null } } catch {} }",
     "  $cfg = '{\"configured\":true}'",
     "} catch { $cfg = '{\"configured\":false,\"error\":\"' + ($_.Exception.Message -replace '\"','') + '\"}' }",
   ];
@@ -559,7 +607,21 @@ const asyncSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(res
  * 在已经提权的进程内执行：安装 Microsoft WHCP com2com 驱动 -> 创建/复用 COM# 端口对 ->
  * 注册 D-Modem 调制解调器 -> 把实际端口写回 config.env -> 验证。
  */
+function regQueryDword(key: string, name: string): number | null {
+  const r = runExe('reg.exe', ['query', key, '/v', name], 15000);
+  if (r.status !== 0) return null;
+  const m = /REG_DWORD\s+0x([0-9a-f]+)/i.exec(r.stdout || '');
+  return m ? parseInt(m[1], 16) : null;
+}
+function regSetDword(key: string, name: string, value: number): void {
+  runExe('reg.exe', ['add', key, '/v', name, '/t', 'REG_DWORD', '/d', String(value), '/f'], 15000);
+}
+function regDelValue(key: string, name: string): void {
+  runExe('reg.exe', ['delete', key, '/v', name, '/f'], 15000);
+}
+
 export async function applyCom2ComCore(installDirArg: string, probe: typeof probeCom2Com = probeCom2Com): Promise<Com2ComApplyResult> {
+
   const dir = path.resolve(installDirArg);
   const log: string[] = [];
   const warnings: string[] = [];
@@ -571,7 +633,11 @@ export async function applyCom2ComCore(installDirArg: string, probe: typeof prob
   try {
     const cfg: DModemConfig = loadConfigLite(dir);
     if (cfg.dteMode !== 'com2com') { result.message = '当前 config.env 不是 com2com 模式，未执行 com2com 安装。'; return result; }
-    note('开始 com2com 安装（com0com ' + COM2COM_VERSION + '，Microsoft WHCP 签名驱动）');
+    const rel = parseWindowsRelease(os.release());
+    const xp = rel.major === 5;              // Windows XP x86：没有 pnputil / DriverStore
+    const modernPnp = rel.major > 6 || (rel.major === 6 && rel.build >= 9200); // Windows 8+ 的 /add-driver 语法
+    const signerName = com2comExpectedSigner();
+    note('开始 com2com 安装（com0com ' + COM2COM_VERSION + '，' + signerName + ' 签名驱动；' + (xp ? 'Windows XP 模式' : modernPnp ? 'Windows 8+ 模式' : 'Windows Vista/7 模式') + '）');
     const pnputil = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'pnputil.exe');
     let env = probe();
     // v2.1.0：更新安装时先看系统里是否已有“正常运行的 com0com”。有健康端口对就
@@ -583,39 +649,73 @@ export async function applyCom2ComCore(installDirArg: string, probe: typeof prob
       result.reusedExisting = true;
       result.driverInstalled = true;
       result.driverSigner = env.whcpSigner;
-      note('检测到已安装且正常运行的 com0com（Microsoft WHCP 签名驱动，服务正在运行，端口对状态正常）；跳过驱动安装和虚拟串口创建，沿用 ' + healthyPair!.dte + ' ⇄ ' + healthyPair!.peer);
+      note('检测到已安装且正常运行的 com0com（' + (env.whcpSigner || signerName) + ' 签名驱动，服务正在运行，端口对状态正常）；跳过驱动安装和虚拟串口创建，沿用 ' + healthyPair!.dte + ' ⇄ ' + healthyPair!.peer);
+    } else if (xp) {
+      // Windows XP 没有 pnputil.exe，也没有 DriverStore：由 setupc.exe install 安装驱动（i386 签名包），
+      // 随后按 com0com ReadMe 执行 setupc.exe update。安装瞬间用 SuppressNewHWUI 抑制“发现新硬件”向导。
+      staging = stageCom2ComPayload(dir);
+      note('Windows XP：没有 pnputil / DriverStore，使用 setupc.exe install + update 安装 ' + signerName + ' 签名的 i386 com0com 驱动');
     } else {
       staging = stageCom2ComPayload(dir);
       for (const inf of ['com0com.inf', 'cncport.inf', 'comport.inf']) {
-        const r = runExe(pnputil, ['/add-driver', path.join(staging, inf), '/install'], 120000);
+        // Windows Vista / 7 的 pnputil 没有 /add-driver：用旧的 -i -a 语法。Windows 8+ 保持 v2.1.1 的语法。
+        const pArgs = modernPnp ? ['/add-driver', path.join(staging, inf), '/install'] : ['-i', '-a', path.join(staging, inf)];
+        const r = runExe(pnputil, pArgs, 120000);
         const firstLine = (r.stdout || r.stderr || r.error || '').split(/\r?\n/).filter(Boolean).slice(0, 2).join(' | ');
-        note('pnputil /add-driver ' + inf + ' -> exit ' + r.status + ' ' + firstLine.slice(0, 300));
+        note('pnputil ' + (modernPnp ? '/add-driver ' : '-i -a ') + inf + ' -> exit ' + r.status + ' ' + firstLine.slice(0, 300));
         if (r.status !== 0) note((r.stdout + '\n' + r.stderr).slice(0, 2000));
       }
       env = probe();
       result.driverInstalled = env.whcpInstalled;
       result.driverSigner = env.whcpSigner;
       if (!env.whcpInstalled) {
-        result.message = '未能把 Microsoft WHCP 签名的 com2com 驱动加入驱动存储。请确认系统允许安装 Microsoft 签名驱动（未开启禁用驱动签名、未使用被篡改的系统文件），或查看 logs\\install.log 中 pnputil 输出。';
+        result.message = '未能把 ' + signerName + ' 签名的 com2com 驱动加入驱动存储。请确认系统允许安装该签名驱动，或查看 logs\\install.log 中 pnputil 输出。';
         return result;
       }
-      note('已确认 DriverStore 中为 Microsoft Windows Hardware Compatibility Publisher 签名的 com0com ' + COM2COM_VERSION + ' 驱动；服务状态：' + (env.driverState || '未知'));
+      note('已确认 ' + signerName + ' 签名的 com0com ' + COM2COM_VERSION + ' 驱动已安装；服务状态：' + (env.driverState || '未知'));
     }
     let pair = healthyPair ?? pickCom2ComPair(env.ports);
     if (!pair) {
       if (!staging) staging = stageCom2ComPayload(dir);
-      const r = runExe(path.join(staging, 'setupc.exe'), ['install', 'PortName=COM#', 'PortName=COM#'], 120000, staging);
-      note('setupc install PortName=COM# PortName=COM# -> exit ' + r.status + ' ' + ((r.stdout || '') + (r.stderr || '')).replace(/\s+/g, ' ').slice(0, 500));
-      for (let i = 0; i < 40 && !pair; i++) { await asyncSleep(750); env = probe(); pair = pickCom2ComPair(env.ports); }
+      // Windows XP：安装驱动/创建端口对时临时抑制“发现新硬件”向导（com0com ReadMe 的 SuppressNewHWUI 办法），之后恢复原值。
+      const supKey = 'HKLM\\Software\\Policies\\Microsoft\\Windows\\DeviceInstall\\Settings';
+      let prevSuppress: number | null = null;
+      if (xp) {
+        prevSuppress = regQueryDword(supKey, 'SuppressNewHWUI');
+        regSetDword(supKey, 'SuppressNewHWUI', 1);
+        note('Windows XP：临时设置 SuppressNewHWUI=1（原值 ' + (prevSuppress === null ? '未设置' : String(prevSuppress)) + '）');
+      }
+      let r: ReturnType<typeof runExe>;
+      try {
+        r = runExe(path.join(staging, 'setupc.exe'), ['install', 'PortName=COM#', 'PortName=COM#'], 120000, staging);
+        note('setupc install PortName=COM# PortName=COM# -> exit ' + r.status + ' ' + ((r.stdout || '') + (r.stderr || '')).replace(/\s+/g, ' ').slice(0, 500));
+        if (xp) {
+          const ru = runExe(path.join(staging, 'setupc.exe'), ['update'], 120000, staging);
+          note('setupc update -> exit ' + ru.status + ' ' + ((ru.stdout || ru.stderr || ru.error || '')).replace(/\s+/g, ' ').slice(0, 300));
+        }
+        for (let i = 0; i < 40 && !pair; i++) { await asyncSleep(750); env = probe(); pair = pickCom2ComPair(env.ports); }
+      } finally {
+        if (xp) {
+          if (prevSuppress === null) regDelValue(supKey, 'SuppressNewHWUI'); else regSetDword(supKey, 'SuppressNewHWUI', prevSuppress);
+          note('Windows XP：已恢复 SuppressNewHWUI 原值');
+        }
+      }
       if (!pair) { result.message = 'com0com 驱动已安装，但创建虚拟串口对失败：setupc 退出码 ' + r.status + '。' + ((r.stderr || r.stdout || r.error || '').slice(0, 300)) + '。没有回退到普通 TCP 模式。'; return result; }
       result.createdPair = true;
       note('已创建 com2com 虚拟串口对：' + pair.dte + '（CNCA0，D-Modem 端点）⇄ ' + pair.peer + '（CNCB0，对端）');
+      if (xp) {
+        env = probe();
+        result.driverInstalled = env.whcpInstalled;
+        result.driverSigner = env.whcpSigner;
+        if (!result.driverInstalled) { result.message = 'setupc install/update 之后仍未检测到 System32\\drivers\\com0com.sys。请查看 logs\\install.log 并按图文教程检查驱动。'; return result; }
+      }
     } else if (reusedExisting) {
       note('沿用已存在且正常运行的 com2com 虚拟串口对：' + pair.dte + ' ⇄ ' + pair.peer);
     } else {
       note('复用已存在的 com2com 虚拟串口对：' + pair.dte + ' ⇄ ' + pair.peer);
     }
     result.dtePort = pair.dte; result.peerPort = pair.peer;
+    if (xp) { env = probe(); result.driverInstalled = env.whcpInstalled; result.driverSigner = env.whcpSigner; }
 
     // 驱动、端口对、config.env 的端口和系统调制解调器绑定全部已经正常：直接返回，
     // 不重写配置、不重启调制解调器设备。更新安装只替换安装目录里的程序文件。
@@ -656,6 +756,7 @@ export async function applyCom2ComCore(installDirArg: string, probe: typeof prob
     const bad = env.modemAttach.filter((m) => isOurs(m) && !isStandard56000Modem(m));
     for (const b of bad) {
       if (!b.instanceId) { note('旧调制解调器 ' + b.key + ' 没有实例 ID，无法自动移除'); continue; }
+      if (!modernPnp) { note('Windows XP / Vista / 7 的 pnputil 没有 /remove-device：跳过自动移除旧调制解调器 ' + b.instanceId + '（可按图文教程手动处理）'); continue; }
       const rr = runExe(pnputil, ['/remove-device', b.instanceId], 60000);
       note('移除旧的/不完整的调制解调器 ' + b.instanceId + ' -> exit ' + rr.status + ' ' + ((rr.stdout || rr.stderr || rr.error || '').replace(/\s+/g, ' ').slice(0, 300)));
     }
@@ -673,7 +774,9 @@ export async function applyCom2ComCore(installDirArg: string, probe: typeof prob
       note('调制解调器配置（复用）：' + JSON.stringify(cr).slice(0, 400));
     } else {
       let raw = '';
-      try { raw = probeRunner ? probeRunner(modemSetupScript(pair.peer), 240000).stdout : ''; } catch { raw = ''; }
+      // Windows XP / Vista / 7：PowerShell 2.0 没有 ConvertFrom-Json / ConvertTo-Json，使用等价的 legacy 脚本。
+      const setupScript = modernPnp ? modemSetupScript(pair.peer) : modemSetupScriptLegacy(pair.peer);
+      try { raw = probeRunner ? probeRunner(setupScript, 240000).stdout : ''; } catch { raw = ''; }
       const mr = parseModemSetupResult(raw);
       note('调制解调器安装：' + JSON.stringify(mr).slice(0, 500));
       if (!mr.registered) result.modemMessage = '调制解调器设备注册失败：' + (mr.error || '未知错误');
@@ -732,7 +835,7 @@ export function initCom2ComCore(deps: {
 }
 
 /** 用 PowerShell Start-Process -Verb RunAs 启动当前 exe 的 --com2com-apply 模式，等待完成并读回结果。 */
-export function elevateCom2ComApply(installDir: string, appExePath: string = process.execPath): Com2ComApplyResult {
+export function elevateCom2ComApply(installDir: string, appExePath: string = appExecutablePath()): Com2ComApplyResult {
   const dir = path.resolve(installDir);
   const runtimeDir = path.join(dir, 'runtime');
   // 每次提权尝试使用独立结果文件。旧实现固定读写 runtime\com2com-apply.json：
@@ -740,20 +843,28 @@ export function elevateCom2ComApply(installDir: string, appExePath: string = pro
   const resultPath = path.join(runtimeDir, 'com2com-apply-' + process.pid + '-' + randomBytes(4).toString('hex') + '.json');
   try { mkdirSync(runtimeDir, { recursive: true }); } catch { /* ignore */ }
   try {
-    const q = (s: string) => "'" + s.replace(/'/g, "''") + "'";
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      "$ProgressPreference = 'SilentlyContinue'",
-      'try {',
-      '  $argLine = ' + q('--com2com-apply "' + dir + '" "' + resultPath + '"'),
-      '  $p = Start-Process -FilePath ' + q(appExePath) + ' -ArgumentList $argLine -Verb RunAs -PassThru -WindowStyle Hidden',
-      '  if ($null -eq $p) { Write-Output "ELEVATE_FAILED"; exit 1 }',
-      '  $p.WaitForExit() | Out-Null',
-      '  Write-Output ("ELEVATED_EXIT=" + $p.ExitCode)',
-      '  exit 0',
-      '} catch { Write-Output ("ELEVATE_ERROR=" + $_.Exception.Message); exit 1 }',
-    ].join('\n');
-    const r = probeRunner ? probeRunner(script, 300000) : { ok: false, stdout: '', stderr: '', error: 'PowerShell 执行器未初始化' };
+    let r: { ok: boolean; stdout: string; stderr: string; error?: string };
+    if (parseWindowsRelease(os.release()).major === 5) {
+      // Windows XP 没有 UAC：管理员账户下直接以当前令牌运行 --com2com-apply。
+      // 受限（非管理员）账户会得到访问被拒，提示用户用管理员账户运行。
+      const sx = spawnSync(appExePath, ['--com2com-apply', dir, resultPath], { encoding: 'utf8', windowsHide: true, timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
+      r = { ok: sx.status === 0 && !sx.error, stdout: String(sx.stdout || ''), stderr: String(sx.stderr || ''), error: sx.error ? String(sx.error.message || sx.error) : undefined };
+    } else {
+      const q = (s: string) => "'" + s.replace(/'/g, "''") + "'";
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        "$ProgressPreference = 'SilentlyContinue'",
+        'try {',
+        '  $argLine = ' + q('--com2com-apply "' + dir + '" "' + resultPath + '"'),
+        '  $p = Start-Process -FilePath ' + q(appExePath) + ' -ArgumentList $argLine -Verb RunAs -PassThru -WindowStyle Hidden',
+        '  if ($null -eq $p) { Write-Output "ELEVATE_FAILED"; exit 1 }',
+        '  $p.WaitForExit() | Out-Null',
+        '  Write-Output ("ELEVATED_EXIT=" + $p.ExitCode)',
+        '  exit 0',
+        '} catch { Write-Output ("ELEVATE_ERROR=" + $_.Exception.Message); exit 1 }',
+      ].join('\n');
+      r = probeRunner ? probeRunner(script, 300000) : { ok: false, stdout: '', stderr: '', error: 'PowerShell 执行器未初始化' };
+    }
     let parsed: Com2ComApplyResult | null = null;
     try {
       if (existsSync(resultPath)) parsed = JSON.parse(readFileSync(resultPath, 'utf8')) as Com2ComApplyResult;
@@ -782,11 +893,19 @@ export function elevateCom2ComApply(installDir: string, appExePath: string = pro
 /** 完成页 / 日志用摘要（不含敏感信息）。 */
 export function formatCom2ComResult(r: Com2ComApplyResult): string[] {
   const lines: string[] = [];
-  lines.push('com2com 驱动：' + (r.driverInstalled ? '已安装（com0com ' + COM2COM_VERSION + '，Microsoft WHCP 签名）' : '安装失败'));
+  lines.push('com2com 驱动：' + (r.driverInstalled ? '已安装（com0com ' + COM2COM_VERSION + '，' + signerShortLabel(r.driverSigner) + ' 签名）' : '安装失败'));
   if (r.reusedExisting) lines.push('已检测到正常运行的 com0com，本次更新未重复安装驱动和虚拟串口。');
   if (r.dtePort && r.peerPort) lines.push('虚拟串口对：' + r.dtePort + '（D-Modem 端点）⇄ ' + r.peerPort + '（调制解调器侧）');
   lines.push('系统调制解调器：' + (r.modemVerified ? '已绑定并校验（标准 56000 bps · Init ATX3 · 硬件流控关闭）→ ' + r.peerPort : (r.modemAttached ? '已绑定到 ' + r.peerPort + '，但复验未通过（将弹出图文教程）' : '未完成自动绑定（将弹出图文教程）')));
   if (r.tutorialRequired) lines.push('需要手动设置：安装完成后立即弹出的“D-Modem 系统调制解调器设置教程”窗口。' + (r.tutorialReasons && r.tutorialReasons.length ? ' 原因：' + r.tutorialReasons.join('；') : ''));
   for (const w of r.warnings) lines.push('警告：' + w);
   return lines;
+}
+
+/** PowerShell 2.0 兼容的“创建并配置标准 56000 bps 调制解调器”脚本模板（Windows XP / Vista / 7）。
+ *  输出与 modemSetupScript 相同的 ---DMODEM-MODEM-RESULT--- JSON 行，但不用 ConvertFrom-Json / ConvertTo-Json。 */
+const LEGACY_MODEM_SETUP_TEMPLATE = "$ErrorActionPreference = 'Continue'\nAdd-Type -TypeDefinition @'\n__DMODEM_CS__\n'@\n$json = '{\"error\":\"not run\"}'\ntry { $json = [DModemModemInstall]::Run('Moto1_Gen', (Join-Path $env:SystemRoot 'INF\\mdmgen.inf'), __DMODEM_PORT__) } catch { $json = '{\"error\":\"' + ($_.Exception.Message -replace '\"','') + '\"}' }\n$registered = $json.Contains('\"registered\":true')\n$installOk = $json.Contains('\"installOk\":true')\n$errorCode = 0\n$mm = [regex]::Match($json, '\"errorCode\":(-?[0-9]+)')\nif ($mm.Success) { $errorCode = [int]$mm.Groups[1].Value }\n$inst = ''\n$mi = [regex]::Match($json, '\"instanceId\":\"([^\"]*)\"')\nif ($mi.Success) { $inst = $mi.Groups[1].Value.Replace('\\\\','\\') }\n$configured = $false\n$configureError = ''\nif ($registered -and $installOk -and $inst) {\n  $port = __DMODEM_PORT__\n__DMODEM_CONFIGURE__\n  if ($cfg -match '\"configured\":true') { $configured = $true }\n  $mc = [regex]::Match($cfg, '\"error\":\"([^\"]*)\"')\n  if ($mc.Success) { $configureError = $mc.Groups[1].Value }\n}\n$regTxt = 'false'; if ($registered) { $regTxt = 'true' }\n$okTxt = 'false'; if ($installOk) { $okTxt = 'true' }\n$confTxt = 'false'; if ($configured) { $confTxt = 'true' }\n$instOut = $inst.Replace('\\', '\\\\')\n$msgOut = ($configureError -replace '\"','')\n$out = '{\"registered\":' + $regTxt + ',\"installOk\":' + $okTxt + ',\"errorCode\":' + $errorCode + ',\"instanceId\":\"' + $instOut + '\",\"configured\":' + $confTxt + ',\"configureError\":\"' + $msgOut + '\"}'\nWrite-Output '---DMODEM-MODEM-RESULT---'\nWrite-Output $out";
+
+export function modemSetupScriptLegacy(comPort: string): string {
+  return LEGACY_MODEM_SETUP_TEMPLATE.split('__DMODEM_PORT__').join(psSingle(comPort)).split('__DMODEM_CS__').join(MODEM_SETUP_CS).split('__DMODEM_CONFIGURE__').join(modemConfigureBody().join('\n'));
 }

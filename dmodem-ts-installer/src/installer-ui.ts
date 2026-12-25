@@ -15,7 +15,8 @@ import { TutorialWindow } from './tutorial-ui';
 import type { DependencyReport, InstallResult } from './core';
 import type { UpdateCheckResult } from './update';
 import type { DModemConfig, DteMode, ValidationIssue } from './types';
-import { getUiLang, isEnglishUi, persistUiLang } from './i18n';
+import { getUiLang, isEnglishUi, persistUiLang, t } from './i18n';
+import { parseWindowsRelease } from './winver';
 
 const W = 840;
 const H = 640;
@@ -102,8 +103,22 @@ class InstallerApp extends NativeWindow {
     // 0 欢迎
     this.staticPage(0, I.welcomeLead, 'D-Modem 是开源的软件调制解调器：通过 SIP 语音通道收发数据、传真和文本电话，无需调制解调器硬件。\n接下来会检查运行条件、配置 SIP，并把程序、配置和桌面控制面板安装到这台电脑。', 28, 172, W - 56, 56);
     this.group(0, I.welcomeGroup, '将安装到这台电脑', 28, 242, W - 56, 148);
-    this.staticPage(0, I.welcomeBody, '•  D-Modem 原版主程序 dmodemd.exe（不修改核心程序）\n•  D-Modem 控制面板和启动器（共用同一份 config.env）\n•  com2com 虚拟串口驱动（com0com 3.0.0.0，Microsoft WHCP 签名，默认启用）\n•  桌面快捷方式“D-Modem”与随附使用说明\n•  共享配置、运行日志和安装记录', 48, 270, W - 80, 110);
-    this.staticPage(0, I.welcomeNotice, '本安装器不会设置开机自启，不写注册表启动项，也不创建计划任务。\nD-Modem 只会在你手动打开控制面板并点击“一键启动”后运行。\n默认安装到当前用户目录；安装 com2com 驱动时会通过 UAC 请求管理员权限。', 28, 398, W - 56, 76, { color: this.accentColor });
+    const com2comSigner = process.arch === 'ia32' ? 'CyberCircuits i386' : 'Microsoft WHCP';
+    const welcomeBodyZh = ['•  D-Modem 原版主程序 dmodemd.exe（不修改核心程序）',
+      '•  D-Modem 控制面板和启动器（共用同一份 config.env）',
+      '•  com2com 虚拟串口驱动（com0com 3.0.0.0，' + com2comSigner + ' 签名，默认启用）',
+      '•  桌面快捷方式“D-Modem”与随附使用说明',
+      '•  共享配置、运行日志和安装记录'].join('\n');
+    const welcomeBodyEn = ['•  D-Modem original main program dmodemd.exe (unmodified)',
+      '•  D-Modem Control Panel and launcher (sharing the same config.env)',
+      '•  com2com virtual serial port driver (com0com 3.0.0.0, ' + com2comSigner + ' signed, enabled by default)',
+      '•  Desktop shortcut "D-Modem" and accompanying instructions',
+      '•  Shared configuration, operation log and installation log'].join('\n');
+    this.staticPage(0, I.welcomeBody, t(welcomeBodyZh, welcomeBodyEn), 48, 270, W - 80, 110);
+    const xpOs = process.platform === 'win32' && parseWindowsRelease(os.release()).major === 5;
+    this.staticPage(0, I.welcomeNotice, t('本安装器不会设置开机自启，不写注册表启动项，也不创建计划任务。\nD-Modem 只会在你手动打开控制面板并点击“一键启动”后运行。\n默认安装到当前用户目录；安装 com2com 驱动时会', 'This installer does not configure startup, registry run keys or scheduled tasks.\nD-Modem only runs after you open the Control Panel and click One-Click Start.\nIt installs to the current user directory by default; ') + (xpOs
+      ? t('在 Windows XP 上需要以管理员账户运行。', 'on Windows XP an administrator account is required to install the com2com driver.')
+      : t('通过 UAC 请求管理员权限。', 'it will request administrator privileges via UAC when installing the com2com driver.')), 28, 398, W - 56, 76, { color: this.accentColor });
     this.staticPage(0, I.welcomeLicense, 'D-Modem 是 AGPL-3.0-only 开源软件。安装程序只负责检测、配置、复制和启动，不修改主程序。', 28, 488, W - 56, 44, { font: this.fontSmall, color: this.mutedColor });
 
     // 1 安装目录

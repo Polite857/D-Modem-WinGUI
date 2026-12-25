@@ -14,6 +14,7 @@ import type { UpdateCheckResult } from './update';
 import type { DModemConfig } from './types';
 import { bundledEngineInfo, detectExternalEngines } from './engine';
 import { getUiLang, isEnglishUi, persistUiLang, t } from './i18n';
+import { appExecutablePath, isHostedByLauncher } from './runtime';
 
 const W = 1020;
 // 控制面板内容在垂直方向紧凑排布，让 1080p 桌面上的系统缩放接近 0.92，
@@ -172,7 +173,8 @@ class PanelApp extends NativeWindow {
     this.addStatic(J.monitorState, '监听已开启：D-Modem 摘机后，将用扬声器实时播放握手音。', 232, 900, 740, 24, { font: this.fontTiny, color: this.mutedColor });
     this.addStatic(123, 'D-Modem 摘机通话时，扬声器实时播放握手音：左声道=对方，右声道=D-Modem。取消勾选立即静音（无需重启）。', 44, 926, 920, 20, { font: this.fontTiny, color: this.mutedColor });
 
-    this.addGroupBox(J.com2comGroup, 'com2com 状态（com0com 3.0.0.0 · Microsoft WHCP 签名）', 28, 956, W - 56, 86);
+    const com2comSigner = process.arch === 'ia32' ? 'CyberCircuits i386' : 'Microsoft WHCP';
+    this.addGroupBox(J.com2comGroup, t('com2com 状态（com0com 3.0.0.0 · ' + com2comSigner + ' 签名）', 'com2com status (com0com 3.0.0.0 · ' + com2comSigner + ' signed)'), 28, 956, W - 56, 86);
     this.addStatic(J.com2comStatus, 'com2com 状态：正在检查…', 44, 976, W - 190, 62, { font: this.fontSmall, color: this.mutedColor });
     this.addButton(J.refreshCom2com, '刷新 com2com 状态', 838, 976, 152, 30, { font: this.fontSmall });
 
@@ -187,7 +189,9 @@ class PanelApp extends NativeWindow {
     try {
       const info = bundledEngineInfo();
       const exts = detectExternalEngines(force);
-      const builtinText = t('JavaScript 启动方式：内置 ', 'JavaScript launch mode: built-in ') + info.label + t('（保底引擎）', ' (fallback engine)');
+      const builtinText = isHostedByLauncher()
+        ? t('JavaScript 启动方式：外部 Node.js（NoNode 启动器，不内置 Node） ', 'JavaScript launch mode: external Node.js (NoNode launcher, no bundled Node) ') + info.label
+        : t('JavaScript 启动方式：内置 ', 'JavaScript launch mode: built-in ') + info.label + t('（保底引擎）', ' (fallback engine)');
       const extText = exts.length
         ? t(' · 外部引擎：', ' · External engines: ') + exts.map((e) => e.name + ' ' + e.version).join(', ')
         : t(' · 未检测到外部 Node.js / Bun（内置引擎即可运行）', ' · No external Node.js / Bun detected (the built-in engine is enough)');
@@ -593,7 +597,7 @@ class PanelApp extends NativeWindow {
   }
 
   private startAndNotice(): void {
-    const r = startModem(this.installDir, process.execPath);
+    const r = startModem(this.installDir, appExecutablePath());
     if (!r.ok) { this.messageBox(r.message, '启动失败', C.MB_OK | C.MB_ICONERROR); this.setControlText(J.notice, r.message); this.setColor(J.notice, this.redColor); return; }
     this.startGuardUntil = Date.now() + 3000;
     this.lastNoticeWasPending = false;
@@ -613,7 +617,7 @@ class PanelApp extends NativeWindow {
 
   private restartAndNotice(): void {
     this.startGuardUntil = 0;
-    const r = restartModem(this.installDir, process.execPath);
+    const r = restartModem(this.installDir, appExecutablePath());
     if (!r.ok) { this.messageBox(r.message, '重启失败', C.MB_OK | C.MB_ICONERROR); this.setControlText(J.notice, r.message); this.setColor(J.notice, this.redColor); return; }
     this.startGuardUntil = Date.now() + 3000;
     this.noticeIsStarting = true;

@@ -3,15 +3,25 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { APP_VERSION, APP_VERSION_LABEL } from './version';
+import { appExecutablePath } from './runtime';
 
 export { APP_VERSION, APP_VERSION_LABEL };
 
 /** 60008 下载站公开目录里的更新元数据（该路径免登录、可直接下载）。 */
 export const UPDATE_INFO_URL = 'https://sip.newageos.top:60008/download/dmodem.json';
-export const UPDATE_DOWNLOAD_URL = 'https://sip.newageos.top:60008/download/D-Modem-Setup.exe';
+export const UPDATE_DOWNLOAD_URL = 'https://sip.newageos.top:60008/download/D-Modem-Setup-x64.exe';
 export const UPDATE_CHECK_TIMEOUT_MS = 12000;
 export const UPDATE_CHECK_OVERALL_TIMEOUT_MS = 20000;
 export const UPDATE_MAX_BYTES = 512 * 1024;
+
+export interface DownloadArtifact {
+  id: string;
+  file: string;
+  url: string;
+  size: number | null;
+  sha256: string | null;
+  requirements?: string;
+}
 
 export interface UpdateInfo {
   version: string;
@@ -20,6 +30,8 @@ export interface UpdateInfo {
   downloadUrl: string;
   sha256: string | null;
   size: number | null;
+  /** v2.2.0：可选的多产物清单（x64 / x86 / x64-nonode）；旧的单 downloadUrl 仍为主下载。 */
+  downloads?: DownloadArtifact[];
 }
 
 export interface UpdateCheckResult {
@@ -72,7 +84,7 @@ export function isUpdateAvailable(latestVersion: string, currentVersion: string 
 const RELEASE_DATE_RE = /^(19|20)\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])[ T]([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/;
 
 function defaultDownloadUrl(sourceUrl: string): string {
-  try { return new URL('D-Modem-Setup.exe', sourceUrl).toString(); } catch { return UPDATE_DOWNLOAD_URL; }
+  try { return new URL('D-Modem-Setup-x64.exe', sourceUrl).toString(); } catch { return UPDATE_DOWNLOAD_URL; }
 }
 
 /** 解析并校验 dmodem.json 文本。任何字段问题都抛出可直接展示的中文错误。 */
@@ -101,7 +113,24 @@ export function parseUpdateInfo(text: string, sourceUrl: string = UPDATE_INFO_UR
   }
   const sha256 = typeof raw.sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(raw.sha256.trim()) ? raw.sha256.trim().toLowerCase() : null;
   const size = typeof raw.size === 'number' && Number.isInteger(raw.size) && raw.size > 0 ? raw.size : null;
-  return { version, releaseDate, changelog, downloadUrl, sha256, size };
+  let downloads: DownloadArtifact[] | undefined;
+  if (Array.isArray(raw.downloads)) {
+    downloads = [];
+    for (const d of raw.downloads) {
+      if (!d || typeof d !== 'object') continue;
+      const file = typeof d.file === 'string' ? d.file.trim() : '';
+      if (!file) continue;
+      let url = defaultDownloadUrl(sourceUrl);
+      if (typeof d.url === 'string' && d.url.trim()) {
+        try { const u = new URL(d.url.trim(), sourceUrl); if (u.protocol === 'https:' || u.protocol === 'http:') url = u.toString(); } catch { /* use default */ }
+      }
+      const dsize = typeof d.size === 'number' && Number.isInteger(d.size) && d.size > 0 ? d.size : null;
+      const dsha = typeof d.sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(d.sha256.trim()) ? d.sha256.trim().toLowerCase() : null;
+      downloads.push({ id: typeof d.id === 'string' ? d.id : file, file, url, size: dsize, sha256: dsha, requirements: typeof d.requirements === 'string' ? d.requirements : '' });
+    }
+    if (!downloads.length) downloads = undefined;
+  }
+  return downloads ? { version, releaseDate, changelog, downloadUrl, sha256, size, downloads } : { version, releaseDate, changelog, downloadUrl, sha256, size };
 }
 
 function clip(text: string, max: number): string {
@@ -172,6 +201,7 @@ export function buildUpdateAvailableText(info: UpdateInfo): string {
     '',
     '请下载新版安装器并运行安装来完成更新。',
     '下载地址：' + info.downloadUrl,
+    ...(info.downloads && info.downloads.length ? ['', '本版下载版本：', ...info.downloads.map((d) => '• ' + d.file + (d.requirements ? '（' + d.requirements + '）' : '') + '\n  ' + d.url)] : []),
     '',
     '是否打开下载页面？',
   ].join('\n');
@@ -230,7 +260,8 @@ export class UpdateCheckRunner {
     try { rmSync(out, { force: true }); } catch { /* ignore */ }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(process.execPath, ['--check-update', out, updateInfoUrl()], { windowsHide: true, stdio: 'ignore' });
+      // NoNode 启动器模式下 process.execPath 是 node.exe；要启动应用自己（启动器）。
+      child = spawn(appExecutablePath(), ['--check-update', out, updateInfoUrl()], { windowsHide: true, stdio: 'ignore' });
       child.on('error', () => { /* 子进程失败时由超时分支给出错误 */ });
       child.unref();
     } catch { return false; }

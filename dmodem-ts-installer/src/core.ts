@@ -16,16 +16,26 @@ import {
 } from './config';
 import type { DetectionItem, DModemConfig, LiveStatus, RuntimeState, StartResult, ValidationIssue } from './types';
 import {
-  probeCom2Com, pickCom2ComPair, findAttachedModem, elevateCom2ComApply, initCom2ComCore,
+  probeCom2Com, pickCom2ComPair, findAttachedModem, elevateCom2ComApply, initCom2ComCore, com2comExpectedSigner,
   type Com2ComApplyResult,
 } from './com2com';
 import { probeNet, planNetwork } from './netpath';
 import { APP_VERSION, APP_VERSION_LABEL } from './version';
 import { UPDATE_INFO_URL } from './update';
 import { t } from './i18n';
+import { appExecutablePath } from './runtime';
+import { parseWindowsRelease, windowsReleaseSupported, windowsReleaseName, windowsXpServicePackSupported } from './winver';
+export { windowsReleaseSupported, windowsReleaseName, windowsNeedsLegacyProbes, windowsXpServicePackSupported } from './winver';
 
 export { APP_VERSION, APP_VERSION_LABEL };
-export const EXPECTED_DMODEM_SHA256 = 'e42e255d8cac7808c198d9903b470332c4b71c2381152470fda6f8f5a7b57427';
+export const EXPECTED_DMODEM_SHA256_X64 = 'e42e255d8cac7808c198d9903b470332c4b71c2381152470fda6f8f5a7b57427';
+export const EXPECTED_DMODEM_SHA256_X86 = '28d65857f0330f0d43265e2131e96a7ae2d0b34f5ccf72df6f952575910c630a';
+/** 兼容旧引用：x64 主负载的哈希（v2.1.1 常量名）。新代码用 expectedDmodemdSha256()。 */
+export const EXPECTED_DMODEM_SHA256 = EXPECTED_DMODEM_SHA256_X64;
+export function expectedDmodemdSha256(arch: string = process.arch): string {
+  return arch === 'ia32' ? EXPECTED_DMODEM_SHA256_X86 : EXPECTED_DMODEM_SHA256_X64;
+}
+
 export const APP_TITLE = 'D-Modem-WinGUI';
 export const PANEL_TITLE = 'D-Modem 控制面板';
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
@@ -110,13 +120,14 @@ export function isSeaApp(): boolean {
 
 /** 开发时从项目 payload 读取；SEA 成品从内嵌资产读取，两个入口内容一致。 */
 export function embeddedDmodemd(): Buffer {
-  if (isSeaApp()) return Buffer.from(sea.getRawAsset('dmodemd.exe'));
-  const p = path.resolve(__dirname, '..', 'payload', 'dmodemd.exe');
-  return readFileSync(p);
+  const asset = process.arch === 'ia32' ? 'dmodemd-x86.exe' : 'dmodemd.exe';
+  if (isSeaApp()) return Buffer.from(sea.getRawAsset(asset));
+  return readFileSync(path.resolve(__dirname, '..', 'payload', asset));
 }
 
 export function embeddedKoffiNode(): Buffer {
   if (isSeaApp()) return Buffer.from(sea.getRawAsset('koffi.node'));
+  if (process.arch === 'ia32') return readFileSync(path.resolve(__dirname, '..', 'vendor', 'koffi-xp', 'koffi.node'));
   const p = path.resolve(__dirname, '..', 'node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node');
   return readFileSync(p);
 }
@@ -124,6 +135,8 @@ export function embeddedKoffiNode(): Buffer {
 /** 启动时把内嵌的 FFI 驱动释放到用户缓存（SEA 的 process.dlopen 只能加载真实文件）。 */
 export function extractKoffiForCurrentProcess(): string {
   if (!isSeaApp()) {
+    // 开发 / NoNode 托管布局：x64 用 npm 的 @koromix/koffi-win32-x64；x86 用重编的 XP 兼容件。
+    if (process.arch === 'ia32') return path.resolve(__dirname, '..', 'vendor', 'koffi-xp', 'koffi.node');
     return path.resolve(__dirname, '..', 'node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node');
   }
   const bytes = embeddedKoffiNode();
@@ -135,13 +148,13 @@ export function extractKoffiForCurrentProcess(): string {
     if (existsSync(dest) && statSync(dest).size === bytes.length) return dest;
   } catch { /* 重新释放 */ }
   const tmp = dest + '.' + process.pid + '.' + randomBytes(3).toString('hex') + '.tmp';
-  writeFileSync(tmp, bytes);
   try {
+    writeFileSync(tmp, bytes);
     renameSync(tmp, dest);
   } catch {
     // 两个控制面板同时首次启动时，另一个进程可能已经完成写入。
-    if (!existsSync(dest) || statSync(dest).size !== bytes.length) throw new Error('无法释放 FFI 运行组件。');
     try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    if (!existsSync(dest) || statSync(dest).size !== bytes.length) throw new Error('无法释放 FFI 运行组件。');
   }
   return dest;
 }
@@ -164,6 +177,8 @@ let jobApiState: JobApi | null | undefined;
 
 function getJobApi(): JobApi | null {
   if (jobApiState !== undefined) return jobApiState;
+  // v2.2.0：Windows XP 上不启用 Job Object（已有回退，不阻止启动）。
+  if (parseWindowsRelease(os.release()).major === 5) { jobApiState = null; return null; }
   try {
     const nativeModule: { exports: any } = { exports: {} };
     process.dlopen(nativeModule as any, extractKoffiForCurrentProcess());
@@ -375,10 +390,17 @@ export function runPowerShell(script: string, timeoutMs = 20000): { ok: boolean;
     // Microsoft.PowerShell.Security（Get-AuthenticodeSignature 等），显式使用 WinPS 的模块路径。
     const sysRoot = process.env.SystemRoot || 'C:\\Windows';
     const winPsModulePath = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules') + ';' + path.join(process.env.ProgramFiles || 'C:\\Program Files', 'WindowsPowerShell', 'Modules');
-    const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(full, 'utf16le').toString('base64')], {
+    // Windows XP 的 PowerShell 2.0 默认装在 System32\WindowsPowerShell\v1.0；优先用这个绝对路径。
+    const winPsExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const psExe = existsSync(winPsExe) ? winPsExe : 'powershell.exe';
+    const r = spawnSync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(full, 'utf16le').toString('base64')], {
       encoding: 'utf8', windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env: { ...process.env, PSModulePath: winPsModulePath },
     });
-    return { ok: r.status === 0 && !r.error, stdout: String(r.stdout || '').replace(/^\uFEFF/, '').trim(), stderr: String(r.stderr || '').trim(), error: r.error ? errorMessage(r.error) : undefined };
+    let errText = r.error ? errorMessage(r.error) : undefined;
+    if (r.error && (r.error as NodeJS.ErrnoException).code === 'ENOENT') {
+      errText = '未找到 Windows PowerShell（powershell.exe）。Windows XP / Vista 可安装 Windows PowerShell 2.0（KB968930）后重试；没有 PowerShell 时部分探测不可用。';
+    }
+    return { ok: r.status === 0 && !r.error, stdout: String(r.stdout || '').replace(/^\uFEFF/, '').trim(), stderr: String(r.stderr || '').trim(), error: errText };
   } catch (err) {
     return { ok: false, stdout: '', stderr: '', error: errorMessage(err) };
   }
@@ -392,6 +414,27 @@ export function getDesktopDir(): string {
   if (!dir || !path.isAbsolute(dir)) dir = path.join(os.homedir(), 'Desktop');
   cachedDesktop = dir;
   return dir;
+}
+
+/** Windows XP 没有 PowerShell 时的桌面快捷方式备用：用系统自带 cscript.exe（VBScript）创建 .lnk。 */
+function createShortcutWithCscript(lnkPath: string, target: string, dir: string): boolean {
+  const vbs = path.join(os.tmpdir(), 'D-Modem-lnk-' + process.pid + '-' + randomBytes(3).toString('hex') + '.vbs');
+  const q = (x: string) => '"' + x.replace(/"/g, '""') + '"';
+  const desc = t('D-Modem 控制面板', 'D-Modem Control Panel');
+  const lines = [
+    'Option Explicit', 'Dim ws, lnk', 'Set ws = CreateObject("WScript.Shell")',
+    'Set lnk = ws.CreateShortcut(' + q(lnkPath) + ')',
+    'lnk.TargetPath = ' + q(target), 'lnk.Arguments = "--panel"',
+    'lnk.WorkingDirectory = ' + q(dir), 'lnk.Description = ' + q(desc),
+    'lnk.IconLocation = ' + q(target + ',0'), 'lnk.WindowStyle = 1', 'lnk.Save',
+    'WScript.Echo ' + q(lnkPath),
+  ];
+  try {
+    writeFileSync(vbs, '\uFEFF' + lines.join('\r\n'), 'utf16le');
+    const cscript = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cscript.exe');
+    const r = spawnSync(existsSync(cscript) ? cscript : 'cscript.exe', ['//nologo', '//B', vbs], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
+    return r.status === 0 && existsSync(lnkPath);
+  } catch { return false; } finally { try { rmSync(vbs, { force: true }); } catch { /* ignore */ } }
 }
 
 export function createDesktopShortcut(installDir: string): string {
@@ -435,6 +478,22 @@ export function createDesktopShortcut(installDir: string): string {
     }
   } catch (err) { fallbackReason = errorMessage(err); }
   try { rmSync(tmpLnk, { force: true }); } catch { /* ignore */ }
+  // Windows XP / 早期 Vista 常常没有 Windows PowerShell：用系统自带的 cscript.exe（VBScript）再试一次。
+  try {
+    if (createShortcutWithCscript(desktopLnk, target, dir)) {
+      appendInstallLog(dir, '桌面快捷方式通过 cscript.exe（VBScript）创建（没有 PowerShell）');
+      return desktopLnk;
+    }
+    if (createShortcutWithCscript(tmpLnk, target, dir)) {
+      try { if (existsSync(desktopLnk)) rmSync(desktopLnk, { force: true }); } catch { /* ignore */ }
+      try { linkSync(tmpLnk, desktopLnk); } catch { /* ignore */ }
+      if (existsSync(desktopLnk)) {
+        try { rmSync(tmpLnk, { force: true }); } catch { /* ignore */ }
+        appendInstallLog(dir, '桌面快捷方式通过 cscript.exe 在 TEMP 创建后硬链接到桌面（没有 PowerShell）');
+        return desktopLnk;
+      }
+    }
+  } catch { /* fall through to the error below */ }
   throw new UserFacingError('创建桌面快捷方式失败' + (r.stderr ? '：' + r.stderr.split(/\r?\n/)[0] : '') + (fallbackReason ? '；备用方式也失败：' + fallbackReason : '') + '。请检查桌面是否可写，或关闭安全软件后重试。');
 }
 
@@ -494,8 +553,11 @@ export function probePortSync(port: number, transport: 'tcp' | 'udp' | 'both'): 
   const out = path.join(os.tmpdir(), 'dmodem-port-' + process.pid + '-' + randomBytes(4).toString('hex') + '.json');
   try {
     const args = ['--probe-port', String(port), transport, out];
-    const cmd = isSeaApp() ? args : [path.resolve(__dirname, 'main.cjs'), ...args];
-    const r = spawnSync(process.execPath, cmd, { encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: 'ignore' });
+    // NoNode 启动器模式下 appExecutablePath() 是启动器本身（它会把参数交给外部 Node.js）；
+    // SEA 下就是 process.execPath；只有开发时直接用 node 运行 main.cjs 才需要显式加主脚本。
+    const exe = appExecutablePath();
+    const cmd = isSeaApp() || exe !== process.execPath ? args : [path.resolve(__dirname, 'main.cjs'), ...args];
+    const r = spawnSync(exe, cmd, { encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: 'ignore' });
     if (r.error) return false;
     if (!existsSync(out)) return false;
     const data = JSON.parse(readFileSync(out, 'utf8'));
@@ -751,7 +813,7 @@ export async function runModemWorker(installDir: string): Promise<number> {
 }
 
 /** 启动独立监督进程。同步返回“请求已发出”，随后界面通过 state.json 的计时器刷新真实状态。 */
-export function startModem(installDir: string, appExePath = process.execPath): StartResult {
+export function startModem(installDir: string, appExePath = appExecutablePath()): StartResult {
   const dir = path.resolve(installDir);
   let cfg: DModemConfig;
   try {
@@ -821,7 +883,7 @@ export function stopModem(installDir: string, waitMs = 6000): StartResult {
   return { ok: true, message: 'D-Modem 已停止。' };
 }
 
-export function restartModem(installDir: string, appExePath = process.execPath): StartResult {
+export function restartModem(installDir: string, appExePath = appExecutablePath()): StartResult {
   const stopped = stopModem(installDir);
   if (!stopped.ok) return stopped;
   return startModem(installDir, appExePath);
@@ -861,7 +923,7 @@ export function performInstall(opts: InstallOptions): InstallResult {
   let com2comResult: Com2ComApplyResult | undefined;
   const payload = embeddedDmodemd();
   const embeddedHash = sha256Hex(payload);
-  if (embeddedHash !== EXPECTED_DMODEM_SHA256) throw new UserFacingError('内嵌的 D-Modem 主程序校验失败，安装文件可能已损坏，请重新获取安装程序。');
+  if (embeddedHash !== expectedDmodemdSha256()) throw new UserFacingError('内嵌的 D-Modem 主程序校验失败，安装文件可能已损坏，请重新获取安装程序。');
   const existing = readRuntimeState(dir);
   if (isStateActive(existing)) throw new UserFacingError('这个目录里的 D-Modem 正在运行。请先在控制面板点击“停止 D-Modem”，关闭控制面板后再重新运行安装程序。');
   const backups: Array<{ target: string; backup: string | null }> = [];
@@ -896,7 +958,7 @@ export function performInstall(opts: InstallOptions): InstallResult {
     appendInstallLog(dir, '开始安装 D-Modem（安装位置：' + dir + '）');
 
     progress(0.15, '正在复制控制面板…');
-    const self = process.execPath;
+    const self = appExecutablePath();
     if (path.resolve(self).toLowerCase() !== path.resolve(paths.appExe).toLowerCase()) {
       const appTmp = paths.appExe + '.' + process.pid + '.tmp';
       try {
@@ -922,8 +984,8 @@ export function performInstall(opts: InstallOptions): InstallResult {
       if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') throw new UserFacingError('无法写入 dmodemd.exe：它可能正在运行，或安装目录不允许写入。请先停止 D-Modem，或换一个当前用户可写的目录。（' + friendlyFsError(err) + '）');
       throw new UserFacingError('释放 D-Modem 主程序失败：' + friendlyFsError(err) + '。');
     }
-    if (sha256Hex(readFileSync(paths.dmodemd)) !== EXPECTED_DMODEM_SHA256) throw new UserFacingError('写入后的 dmodemd.exe 校验失败：文件可能被安全软件修改或磁盘写入不完整。');
-    appendInstallLog(dir, 'dmodemd.exe 已释放并通过 SHA-256 校验（' + EXPECTED_DMODEM_SHA256.slice(0, 12) + '…）');
+    if (sha256Hex(readFileSync(paths.dmodemd)) !== expectedDmodemdSha256()) throw new UserFacingError('写入后的 dmodemd.exe 校验失败：文件可能被安全软件修改或磁盘写入不完整。');
+    appendInstallLog(dir, 'dmodemd.exe 已释放并通过 SHA-256 校验（' + expectedDmodemdSha256().slice(0, 12) + '…）');
 
     progress(0.6, '正在保存 SIP 配置…');
     saveConfig(dir, finalCfg);
@@ -931,7 +993,7 @@ export function performInstall(opts: InstallOptions): InstallResult {
 
     if (finalCfg.dteMode === 'com2com') {
       progress(0.68, '正在检查 com2com 虚拟串口驱动（已有正常运行时不会重装；需要管理员权限）…');
-      appendInstallLog(dir, 'com2com 模式：检查 Microsoft WHCP 签名驱动并创建/复用虚拟串口对（已有正常运行的就跳过安装；需要管理员权限）');
+      appendInstallLog(dir, 'com2com 模式：检查 ' + com2comExpectedSigner() + ' 签名驱动并创建/复用虚拟串口对（已有正常运行的就跳过安装；需要管理员权限）');
       const c2 = elevateCom2ComApply(dir);
       com2comResult = c2;
       for (const line of c2.log) appendInstallLog(dir, '[com2com] ' + line);
@@ -994,7 +1056,7 @@ export function buildReadme(c: DModemConfig): string {
       ? '4. 默认使用 com2com 虚拟串口：D-Modem 打开 ' + c.dteAddress + '（DTE 端点），Windows 的“D-Modem (com2com)”调制解调器绑定到对端 ' + c.com2comPeerPort + '。把终端软件/拨号程序连接到 ' + c.com2comPeerPort + ' 即可与 D-Modem 通信。'
       : '4. ' + (c.dteMode === 'tcp' ? '当前使用本机 TCP DTE：' + c.dteAddress : '当前使用既有 COM 串口 DTE：' + c.dteAddress) + '。把终端软件、虚拟机或拨号程序连接到它。',
     '   在终端中先发 ATX3 关闭拨号音检测，再发 ATD号码 拨号；SIP 线路没有拨号音，V.32bis 示例：AT+MS=132,0,4800,9600。',
-    '   com2com/com0com 驱动为 3.0.0.0，采用 Microsoft WHCP 签名（Microsoft Windows Hardware Compatibility Publisher）；',
+    (process.arch === 'ia32' ? '   com2com/com0com 驱动为 3.0.0.0，采用 CyberCircuits 签名的 i386 签名包（Windows XP 不强制内核驱动签名）；' : '   com2com/com0com 驱动为 3.0.0.0，采用 Microsoft WHCP 签名（Microsoft Windows Hardware Compatibility Publisher）；'),
     '   驱动文件在安装目录 com2com\\ 下。无需关闭 Secure Boot，也无需禁用驱动签名强制。',
     '5. 停止：在控制面板点击“停止 D-Modem”。关闭控制面板窗口不会停止已运行的 D-Modem。',
     '',
@@ -1047,6 +1109,19 @@ export function buildReadme(c: DModemConfig): string {
     '• 早期媒体拨号串 07623453409-703 的 INVITE 被叫号码是 07623453409，3 个 DTMF 数字 7、0、3 依次发送，',
     '  不会再拼成 07623453409703。',
     '',
+    'v2.2.0 更新（Windows XP SP2+ / Windows Vista SP2+ / 三个发行版本 / 自动语言）',
+    '--------------------------------------------------------------------------',
+    '• 三个发行版本（文件名精确为）：',
+    '  · D-Modem-Setup-x64.exe —— x64，内置 Node Legacy v24.24.0 x64；Windows Vista SP2 及以上 x64（Vista SP2 / 7 / 8 / 8.1 / 10 / 11）。',
+    '  · D-Modem-Setup-x86.exe —— x86，内置 Node Legacy v24.24.0 x86 + com0com 3.0.0.0 i386 CyberCircuits 签名包 + 重编 XP 兼容 koffi.node + 32 位 dmodemd.exe；Windows XP SP2 及以上 32 位 Windows。',
+    '  · D-Modem-Setup-NoNode-x64.exe —— x64，不内置 Node.js 的原生启动器；Windows Vista SP2 及以上 x64，需要本机已有 Node.js 20.12 或更高版本（从 PATH、常见安装目录或 DMODEM_NODE_EXE 查找）。',
+    '• Windows XP 默认没有 PowerShell：com2com 模式请先安装 Windows PowerShell 2.0（KB968930）。没有 PowerShell 时仍可用“本机 TCP”模式；',
+    '  桌面快捷方式改用系统自带的 cscript.exe 创建；com2com / 网络路径探测不可用。',
+    '• x86 版在 64 位 Windows（WOW64）上会拒绝运行并提示改用 x64 版本，避免把 i386 内核驱动装到 x64 系统。',
+    '• Windows XP 上 com2com 用 setupc.exe install + update 安装 i386 驱动（没有 pnputil / DriverStore），安装时临时用 SuppressNewHWUI 抑制新硬件向导。',
+    '• 语言：DMODEM_LANG → %LOCALAPPDATA%\\D-Modem\\ui-lang.txt → 系统语言（注册表 LCID / Intl）。中文系（含 zh-CN / zh-TW / zh-HK / zh-SG / zh-MO）→ 简体中文；其它语言 → 英文；检测不到 → 英文。',
+    '• 64 位 Windows 8+ 的原有行为（除版本号与语言默认）不变。',
+    '',
     'v2.1.1 更新（Node Legacy 保底引擎 / English / D-Modem-WinGUI）',
     '---------------------------------------------------------------',
     '• 产品名称统一为 D-Modem-WinGUI。安装向导和控制面板右上角新增“English / 中文”语言按钮，',
@@ -1055,9 +1130,8 @@ export function buildReadme(c: DModemConfig): string {
     '  Node Legacy 是兼容较旧 Windows 的真实 Node.js 24 构建，不是 QuickWin 或兼容层；本程序仍需要 64 位 Windows。',
     '• 控制面板底部新增“JavaScript 启动方式”，显示内置 Node Legacy 与探测到的外部 Node.js / Bun 版本；',
     '  “检测外部 JS 引擎”可重新扫描。外部引擎只做只读展示，不会替换当前进程，也不会改变启动方式。',
-    '• 本版要求 64 位 Windows 8 / 8.1 / 10 / 11。Windows 7 与 Windows XP 不受支持：网络路径与 com2com 探测依赖',
-    '  Windows 8+ / PowerShell 3+ 的命令；Windows 7 支持计划在后续版本再做，本版不提供 Win7 / XP 安装。',
-    '  安装向导会检查并拒绝不满足要求的系统或架构。',
+    '• 系统要求（v2.2.0）：x64 版本要求 Windows Vista SP2+ x64；x86 版本要求 Windows XP SP2+ x86（之后的 32 位 Windows 也可）。',
+    '  Windows XP / Vista / 7 的探测脚本降级为 PowerShell 2.0 兼容实现；不满足要求时安装向导会检查并拒绝。',
     '• English 界面覆盖安装向导、控制面板、更新提示和运行状态；长英文会自动缩小字号或改为更短的英文。',
     '',
     '网络路径开关（控制面板 → 网络路径，三个开关默认全部关闭 = 强制直连）',
@@ -1136,7 +1210,7 @@ export function buildReadmeEn(c: DModemConfig): string {
     '',
     'RS-232 DTE and system modem',
     '--------------------------',
-    'The default com2com driver (com0com 3.0.0.0, Microsoft WHCP signed) creates a virtual null-modem pair.',
+    (process.arch === 'ia32' ? 'The default com2com driver (com0com 3.0.0.0 i386, CyberCircuits signed) creates a virtual null-modem pair.' : 'The default com2com driver (com0com 3.0.0.0, Microsoft WHCP signed) creates a virtual null-modem pair.'),
     'The files are in the com2com subfolder; do not disable Secure Boot or driver signature enforcement.',
     'During setup, D-Modem-WinGUI tries to bind the Windows standard 56000 bps modem driver to the peer port,',
     'with Init ATX3 and hardware flow control off. If automatic binding fails, the illustrated setup tutorial opens.',
@@ -1178,13 +1252,31 @@ export function buildReadmeEn(c: DModemConfig): string {
     '',
     'JavaScript engine and supported systems',
     '---------------------------------------',
-    'D-Modem-WinGUI is a single-file Windows x64 executable. Its built-in fallback engine is Node Legacy v24.24.0,',
-    'a real Node.js 24 build by a third party (BSD-3-Clause): https://github.com/Alex313031/node-legacy',
+    'v2.2.0 ships three files. D-Modem-Setup-x64.exe and D-Modem-Setup-x86.exe are single-file SEAs whose',
+    'built-in engine is Node Legacy v24.24.0 (BSD-3-Clause): https://github.com/Alex313031/node-legacy',
+    'D-Modem-Setup-NoNode-x64.exe is a native x64 launcher with no bundled Node.js; it runs the same JavaScript',
+    'from a user-supplied Node.js 20.12+ (found on PATH, in common install folders, or DMODEM_NODE_EXE).',
     'The Control Panel shows the engine in use and any external Node.js / Bun found on PATH or in common folders.',
     'Rescan engines only refreshes that display. External engines are never used to replace the running process.',
-    'Supported: 64-bit Windows 8 / 8.1 / 10 / 11. Windows 7 and Windows XP are not supported in this version:',
-    'the network path and com2com probes use Windows 8+ / PowerShell 3+ cmdlets (Windows 7 support is planned',
-    'for a later release), and the bundled com0com payload is x64.',
+    'System requirements: x64 builds need Windows Vista SP2 or later x64; the x86 build needs Windows XP SP2 or',
+    'later x86 (also later 32-bit Windows). The probes fall back to PowerShell 2.0 compatible WMI / registry',
+    'implementations on XP, Vista and 7. The x86 build refuses to run on 64-bit Windows under WOW64.',
+    '',
+    'v2.2.0 changes (Windows XP SP2+ / Windows Vista SP2+ / three distributions / automatic language)',
+    '------------------------------------------------------------------------------------------------',
+    '• Three distributions: D-Modem-Setup-x64.exe (x64, bundled Node Legacy, Windows Vista SP2+ x64),',
+    '  D-Modem-Setup-x86.exe (x86, bundled Node Legacy, com0com 3.0.0.0 i386 CyberCircuits-signed payload,',
+    '  XP-compatible koffi.node and 32-bit dmodemd.exe; Windows XP SP2+ 32-bit Windows), and',
+    '  D-Modem-Setup-NoNode-x64.exe (x64 native launcher without a bundled Node.js; Windows Vista SP2+ x64',
+    '  with Node.js 20.12 or newer installed - found on PATH, in the usual install folders or via DMODEM_NODE_EXE).',
+    '• Windows XP has no PowerShell by default: com2com mode needs Windows PowerShell 2.0 (KB968930). Without it,',
+    '  local TCP mode still works, the shortcut is created with cscript.exe, and com2com/network probes fail.',
+    '• The x86 build refuses to run on 64-bit Windows (WOW64) and points to the x64 builds.',
+    '• On Windows XP, com2com is installed with setupc.exe install + update (no pnputil / DriverStore);',
+    '  SuppressNewHWUI is set temporarily while it runs.',
+    '• Language: DMODEM_LANG -> %LOCALAPPDATA%\\D-Modem\\ui-lang.txt -> system language (registry LCID / Intl).',
+    '  Chinese locales (zh-CN / zh-TW / zh-HK / zh-SG / zh-MO ...) -> Simplified Chinese; other languages -> English;',
+    '  unknown -> English. Manual English / 中文 and DMODEM_LANG still take priority.',
     '',
     'Language',
     '--------',
@@ -1197,7 +1289,7 @@ export function buildReadmeEn(c: DModemConfig): string {
     'This version: ' + APP_VERSION_LABEL + '. Each start reads ' + UPDATE_INFO_URL + '.',
     'If a newer version is published, a dialog shows the version, release time and changelog and offers the download page.',
     'The Updates button checks manually. Update checks only notify and open the download page; they never install silently.',
-    'Download the new D-Modem-Setup.exe and run it to update an existing installation.',
+    'Download the new D-Modem-Setup-x64.exe (or the x86 / NoNode x64 file for your system) and run it to update an existing installation.',
     '',
     'Configuration, logs and security',
     '--------------------------------',
@@ -1235,29 +1327,38 @@ function chooseAvailablePort(start: number, transport: 'tcp' | 'udp' | 'both', a
   return null;
 }
 
-/** v2.1.1 支持范围：Windows 8 / 8.1（6.2.9200 / 6.3.9600）、10、11 x64。
- *  Windows 7（6.1）与 XP（5.x）明确拒绝：网络路径与 com2com 探测依赖 PowerShell 3+ 的命令。 */
-export function windowsReleaseSupported(release: string): boolean {
-  const parts = release.split('.');
-  const major = Number(parts[0] || '0');
-  const buildNumber = Number(parts[2] || '0');
-  return major > 6 || (major === 6 && buildNumber >= 9200);
+/** v2.2.0 支持范围见 winver.ts：x64 为 Windows Vista SP2+，x86 为 Windows XP SP2+ 及之后的 32 位 Windows。 */
+function readSerialCommFromRegistry(): string[] {
+  // Windows XP 没有 PowerShell 时的 COM 端口枚举：HKLM\HARDWARE\DEVICEMAP\SERIALCOMM。
+  try {
+    const r = spawnSync('reg.exe', ['query', 'HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    if (r.status !== 0) return [];
+    const out: string[] = [];
+    for (const line of String(r.stdout || '').split(/\r?\n/)) {
+      const m = /\s(COM\d+)\s*$/i.exec(line.trim());
+      if (m) out.push(m[1].toUpperCase());
+    }
+    return Array.from(new Set(out));
+  } catch { return []; }
 }
-
-export function windowsReleaseName(release: string): string {
-  const parts = release.split('.');
-  const major = Number(parts[0] || '0');
-  const buildNumber = Number(parts[2] || '0');
-  if (major >= 10) return buildNumber >= 22000 ? 'Windows 11' : 'Windows 10';
-  if (major === 6) return buildNumber >= 9200 ? 'Windows 8 / 8.1' : 'Windows 7';
-  return 'Windows ' + release;
-}
-
 
 function getSerialPortNames(): string[] {
   const r = runPowerShell('[System.IO.Ports.SerialPort]::GetPortNames()');
-  if (!r.ok) return [];
-  return r.stdout.split(/[\s,;]+/).map((x) => x.trim().toUpperCase()).filter((x) => /^COM\d+$/.test(x));
+  if (r.ok) return r.stdout.split(/[\s,;]+/).map((x) => x.trim().toUpperCase()).filter((x) => /^COM\d+$/.test(x));
+  return readSerialCommFromRegistry();
+}
+
+
+/** 读 Windows XP 的 CSDVersion（'Service Pack 3'）。读不到返回 ''。基于 reg.exe（XP 自带），不依赖 PowerShell。 */
+let cachedCsdVersion: string | null = null;
+export function readWindowsCsdVersion(): string {
+  if (cachedCsdVersion !== null) return cachedCsdVersion;
+  try {
+    const r = spawnSync('reg.exe', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion', '/v', 'CSDVersion'], { encoding: 'utf8', windowsHide: true, timeout: 8000 });
+    const m = /CSDVersion\s+REG_SZ\s+(.*)$/mi.exec(String(r.stdout || ''));
+    cachedCsdVersion = m ? m[1].trim() : '';
+  } catch { cachedCsdVersion = ''; }
+  return cachedCsdVersion;
 }
 
 export function detectDependencies(inputCfg: DModemConfig, installDir: string): DependencyReport {
@@ -1268,19 +1369,35 @@ export function detectDependencies(inputCfg: DModemConfig, installDir: string): 
 
   const release = os.release();
   const buildNumber = Number(release.split('.')[2] || '0');
-  // Windows 8 (6.2.9200+) x64 is the minimum: the network path and com2com probes need PowerShell 3+ cmdlets.
-  // Windows 7 and XP are deliberately rejected in v2.1.1 (Win7 support is planned for a later release).
-  const winOk = process.platform === 'win32' && windowsReleaseSupported(release);
-  if (!winOk) items.push({ level: 'fail', title: t('Windows 版本', 'Windows version'), detail: t('需要 Windows 8 / 10 / 11 x64（当前 ', 'Requires Windows 8 / 10 / 11 x64 (currently ') + release + t('）。', ').') });
-  else {
+  // v2.2.0：x64 → Windows Vista SP2+（6.0.6002+）；x86 → Windows XP SP2+（5.1.2600）及之后的 32 位 Windows。
+  const arch = process.arch;
+  const signerName = com2comExpectedSigner();
+  const rel = parseWindowsRelease(release);
+  const winOk = process.platform === 'win32' && windowsReleaseSupported(release, arch);
+  if (!winOk) {
+    const need = arch === 'ia32' ? '需要 Windows XP SP2 或更高版本（32 位 x86；当前 ' : '需要 Windows Vista SP2 或更高版本（x64；当前 ';
+    const needEn = arch === 'ia32' ? 'Requires Windows XP SP2 or later (32-bit x86; currently ' : 'Requires Windows Vista SP2 or later (x64; currently ';
+    items.push({ level: 'fail', title: t('Windows 版本', 'Windows version'), detail: t(need + release + '）。', needEn + release + ').') });
+  } else {
     const osName = windowsReleaseName(release);
     items.push({ level: 'ok', title: t('Windows 版本', 'Windows version'), detail: t('Windows ', 'Windows ') + release + t('（', ' (') + osName + t('）', ')') });
   }
-  if (process.arch === 'x64') items.push({ level: 'ok', title: '处理器架构', detail: 'x64；dmodemd.exe 是 64 位原生程序。' });
-  else items.push({ level: 'fail', title: '处理器架构', detail: '需要 Windows x64，当前为 ' + process.arch + '。请使用 64 位 Windows 安装程序。' });
+  if (arch === 'x64') items.push({ level: 'ok', title: t('处理器架构', 'Processor architecture'), detail: t('x64；dmodemd.exe 是 64 位原生程序。', 'x64; dmodemd.exe is a native 64-bit binary.') });
+  else if (arch === 'ia32') {
+    if (process.env.PROCESSOR_ARCHITEW6432) {
+      items.push({ level: 'fail', title: t('处理器架构', 'Processor architecture'), detail: t('这是 32 位 x86 版本，但当前 Windows 是 64 位的（WOW64）。请改用 D-Modem-Setup-x64.exe 或 D-Modem-Setup-NoNode-x64.exe。', 'This is the 32-bit x86 build, but Windows is 64-bit (WOW64). Please use D-Modem-Setup-x64.exe or D-Modem-Setup-NoNode-x64.exe.') });
+    } else items.push({ level: 'ok', title: t('处理器架构', 'Processor architecture'), detail: t('x86；dmodemd-x86.exe 是 32 位 XP 兼容程序（com0com i386 签名包）。', 'x86; dmodemd-x86.exe is a 32-bit XP-compatible binary (com0com i386 signed package).') });
+  } else items.push({ level: 'fail', title: t('处理器架构', 'Processor architecture'), detail: t('不支持的处理器架构：', 'Unsupported processor architecture: ') + arch + t('。', '.') });
+
+  // Windows XP 的 build 号都是 2600：还必须确认 Service Pack >= 2（注册表 CSDVersion）。
+  if (process.platform === 'win32' && arch === 'ia32' && rel.major === 5 && rel.minor === 1) {
+    const csd = readWindowsCsdVersion();
+    if (windowsXpServicePackSupported(csd)) items.push({ level: 'ok', title: t('Windows XP 服务包', 'Windows XP Service Pack'), detail: t(csd + '（需要 Service Pack 2 或更高）', csd + ' (Service Pack 2 or later required)') });
+    else items.push({ level: 'fail', title: t('Windows XP 服务包', 'Windows XP Service Pack'), detail: t('需要 Windows XP Service Pack 2 或更高版本（当前：', 'Requires Windows XP Service Pack 2 or later (currently: ') + (csd || t('未检测到 CSDVersion / 无 Service Pack', 'CSDVersion not detected / no Service Pack')) + t('）。', ').') });
+  }
 
   const payloadHash = sha256Hex(embeddedDmodemd());
-  if (payloadHash !== EXPECTED_DMODEM_SHA256) items.push({ level: 'fail', title: 'D-Modem 主程序（内嵌）', detail: '安装器内嵌负载的 SHA-256 不匹配，文件可能损坏。请重新下载安装程序。' });
+  if (payloadHash !== expectedDmodemdSha256()) items.push({ level: 'fail', title: 'D-Modem 主程序（内嵌）', detail: '安装器内嵌负载的 SHA-256 不匹配，文件可能损坏。请重新下载安装程序。' });
 
   // com2com 环境检测：结果会写入安装日志（logs\install.log）并由依赖检测页显示。
   const c2 = probeCom2Com();
@@ -1288,17 +1405,30 @@ export function detectDependencies(inputCfg: DModemConfig, installDir: string): 
   appendInstallLog(path.resolve(installDir), '[环境检测] Windows ' + release + '（build ' + buildNumber + '）' + process.arch + '；管理员=' + c2.isAdmin +
     '；Secure Boot=' + (c2.secureBoot === null ? '未知' : c2.secureBoot ? '开启' : '关闭') +
     '；HVCI=' + (c2.hvciRunning ? '运行中' : c2.hvciEnabled === true ? '已启用' : c2.hvciEnabled === false ? '关闭' : '未知') +
-    '；com2com WHCP 驱动=' + (c2.whcpInstalled ? '已安装' : '未安装') + '；服务=' + (c2.driverState || '无') +
+    '；com2com 驱动=' + (c2.whcpInstalled ? '已安装' : '未安装') + '；服务=' + (c2.driverState || '无') +
     '；com2com 端口=' + c2.ports.map((p) => p.port || p.friendlyName).join(',') + '；调制解调器绑定=' + c2.modemAttach.map((m) => m.attachedTo).join(',') +
     (c2.probeError ? '；探测错误=' + c2.probeError : ''));
-  items.push({ level: c2.isAdmin ? 'ok' : 'warn', title: '管理员权限（com2com 安装）', detail: c2.isAdmin ? '当前进程已有管理员权限，可直接安装 com2com 驱动。' : (c2Mode ? '当前进程不是管理员：安装 com2com 驱动时安装器会用 UAC 请求管理员权限，请选择“是”。取消或拒绝会导致 com2com 安装失败，且不会自动回退到普通模式。' : '当前进程不是管理员；本机 TCP 模式不需要管理员权限。') });
-  items.push({ level: 'ok', title: 'Secure Boot', detail: c2.secureBoot === true ? '已开启。com2com 方案使用 Microsoft WHCP 签名的 com0com 3.0.0.0 驱动，无需关闭 Secure Boot。' : c2.secureBoot === false ? '未开启（或不受支持）。仍使用 Microsoft WHCP 签名驱动。' : '未能读取 Secure Boot 状态（可能不支持 UEFI 或被系统策略限制）。' });
+  const xpOs = rel.major === 5;
+  const adminWarn = xpOs
+    ? t('当前进程不是管理员：Windows XP 没有 UAC，请以管理员账户重新运行安装器来安装 com2com 驱动。', 'This process is not administrator: Windows XP has no UAC; re-run the installer as an administrator account to install the com2com driver.')
+    : t('当前进程不是管理员：安装 com2com 驱动时安装器会用 UAC 请求管理员权限，请选择“是”。取消或拒绝会导致 com2com 安装失败，且不会自动回退到普通模式。', 'This process is not administrator: the installer will request elevation via UAC when installing the com2com driver. Canceling or denying makes com2com installation fail without falling back to TCP mode.');
+  items.push({ level: c2.isAdmin ? 'ok' : 'warn', title: t('管理员权限（com2com 安装）', 'Administrator privileges (com2com installation)'), detail: c2.isAdmin
+    ? t('当前进程已有管理员权限，可直接安装 com2com 驱动。', 'This process already has administrator privileges and can install the com2com driver directly.')
+    : (c2Mode ? adminWarn : t('当前进程不是管理员；本机 TCP 模式不需要管理员权限。', 'This process is not administrator; local TCP mode does not require administrator privileges.')) });
+  items.push({ level: 'ok', title: 'Secure Boot', detail: c2.secureBoot === false
+    ? t('未开启（或不受支持）。com2com 使用 ', 'Not enabled (or not supported). com2com uses the ') + signerName + t(' 签名的 com0com 3.0.0.0 驱动。', '-signed com0com 3.0.0.0 driver.')
+    : c2.secureBoot === true
+      ? t('已开启。com2com 使用 ', 'Enabled. com2com uses the ') + signerName + t(' 签名的 com0com 3.0.0.0 驱动', '-signed com0com 3.0.0.0 driver')
+        + (arch === 'ia32' ? t('（Windows XP 不强制内核驱动签名）。', ' (Windows XP does not enforce kernel driver signing).') : t('，无需关闭 Secure Boot。', '; no need to disable Secure Boot.'))
+      : t('未能读取 Secure Boot 状态（可能不支持 UEFI 或被系统策略限制）。', 'Could not read Secure Boot state (UEFI may be unsupported or blocked by system policy).') });
   items.push({ level: 'ok', title: '内存完整性 / HVCI', detail: (c2.hvciRunning || c2.hvciEnabled === true) ? ('已开启' + (c2.hvciRunning ? '并正在运行' : '') + '。com2com 方案不依赖关闭内存完整性，也不会修改该安全设置。') : ('未启用' + (c2.hvciEnabled === false ? '（Enabled=0）' : '（状态未能确认）') + '。无需关闭 Secure Boot，也无需禁用驱动签名强制。') });
   if (c2.probeError) items.push({ level: 'ok', title: 'com2com 环境探测', detail: '部分探测未成功：' + c2.probeError + '。安装器仍会尝试安装，失败时会显示原始错误。' });
   if (c2Mode) {
-    if (c2.whcpInstalled) items.push({ level: 'ok', title: 'com2com 驱动', detail: '已检测到 Microsoft WHCP 签名的 com0com 3.0.0.0 驱动（' + c2.whcpSigner + '）；服务状态：' + (c2.driverState || '未加载') + '。' });
-    else items.push({ level: 'ok', title: 'com2com 驱动', detail: '尚未安装。安装时会从安装器内嵌的 Microsoft WHCP 签名包安装 com0com 3.0.0.0 驱动（需要管理员权限）。' });
-    items.push({ level: 'ok', title: '驱动签名状态', detail: c2.whcpInstalled ? 'Microsoft Windows Hardware Compatibility Publisher（WHCP，目录签名有效）。' : '待安装：将使用 Microsoft WHCP 签名的目录文件（com0com.cat / cncport.cat / comport.cat）；不会关闭 Secure Boot 或驱动签名强制。' });
+    if (c2.whcpInstalled) items.push({ level: 'ok', title: t('com2com 驱动', 'com2com driver'), detail: t('已检测到 ', 'Detected ') + (c2.whcpSigner || signerName) + t(' 签名的 com0com 3.0.0.0 驱动；服务状态：', '-signed com0com 3.0.0.0 driver; service status: ') + (c2.driverState || t('未加载', 'not loaded')) + t('。', '.') });
+    else items.push({ level: 'ok', title: t('com2com 驱动', 'com2com driver'), detail: t('尚未安装。安装时会从安装器内嵌的 ', 'Not installed. Setup will install the com0com 3.0.0.0 driver from the embedded ') + signerName + t(' 签名包安装 com0com 3.0.0.0 驱动（需要管理员权限）。', '-signed package (administrator privileges required).') });
+    items.push({ level: 'ok', title: t('驱动签名状态', 'Driver signature status'), detail: arch === 'ia32'
+      ? (c2.whcpInstalled ? t('CyberCircuits 签名的 i386 目录文件（com0com.cat 被 com0com.inf / cncport.inf / comport.inf 共用）；Windows XP x86 不强制内核驱动签名。', 'CyberCircuits-signed i386 catalog (com0com.cat is shared by com0com.inf / cncport.inf / comport.inf); Windows XP x86 does not enforce kernel driver signing.') : t('待安装：使用 CyberCircuits 签名的 i386 目录文件 com0com.cat；Windows XP x86 不强制内核驱动签名。', 'To be installed: CyberCircuits-signed i386 catalog com0com.cat; Windows XP x86 does not enforce kernel driver signing.'))
+      : (c2.whcpInstalled ? t('Microsoft Windows Hardware Compatibility Publisher（WHCP，目录签名有效）。', 'Microsoft Windows Hardware Compatibility Publisher (WHCP, valid catalog signature).') : t('待安装：将使用 Microsoft WHCP 签名的目录文件（com0com.cat / cncport.cat / comport.cat）；不会关闭 Secure Boot 或驱动签名强制。', 'To be installed: Microsoft WHCP-signed catalogs (com0com.cat / cncport.cat / comport.cat); Secure Boot and driver signature enforcement are not disabled.')) });
     const pair = pickCom2ComPair(c2.ports);
     if (pair) items.push({ level: 'ok', title: 'com2com 虚拟串口', detail: '已存在虚拟串口对 ' + pair.dte + ' ⇄ ' + pair.peer + '（将复用）。' });
     else items.push({ level: 'ok', title: 'com2com 虚拟串口', detail: '尚未创建。安装时用 com0com setupc 创建一对 COM# 虚拟串口（Windows 自动编号，不占用现有串口）。' });
@@ -1330,8 +1460,12 @@ export function detectDependencies(inputCfg: DModemConfig, installDir: string): 
   }
 
   const ps = runPowerShell('exit 0', 10000);
-  if (ps.ok) items.push({ level: 'ok', title: '桌面快捷方式组件', detail: '系统自带 Windows PowerShell 可用，将用于创建 D-Modem.lnk。' });
-  else items.push({ level: 'fail', title: '桌面快捷方式组件', detail: '未检测到可用的 Windows PowerShell，无法创建桌面快捷方式。请运行 Windows 更新或系统修复后重试；不是安装其他软件可以自动补齐的。' });
+  if (ps.ok) {
+    const psv = runPowerShell('$PSVersionTable.PSVersion.Major', 10000);
+    const major = Number((psv.stdout || '').trim().split(/\r?\n/).pop());
+    if (Number.isFinite(major) && major > 0 && major < 2) items.push({ level: 'warn', title: t('桌面快捷方式组件', 'Desktop shortcut component'), detail: t('检测到 Windows PowerShell ', 'Detected Windows PowerShell ') + major + t('.0。本版需要 Windows PowerShell 2.0+（Windows XP / Vista 可安装 KB968930）：探测与 com2com 自动安装会失败，快捷方式会改用 cscript.exe 创建。', '.0. This version requires Windows PowerShell 2.0+ (Windows XP / Vista: install KB968930): probes and automatic com2com installation will fail; the shortcut will be created with cscript.exe instead.') });
+    else items.push({ level: 'ok', title: t('桌面快捷方式组件', 'Desktop shortcut component'), detail: t('Windows PowerShell 可用（', 'Windows PowerShell is available (') + (Number.isFinite(major) && major > 0 ? 'v' + major : '2.0+') + t('），将用于创建 D-Modem.lnk 与探测系统状态。', '); it will be used to create D-Modem.lnk and probe system state.') });
+  } else items.push({ level: 'warn', title: t('桌面快捷方式组件', 'Desktop shortcut component'), detail: t('未检测到可用的 Windows PowerShell（Windows XP / Vista 需要 Windows PowerShell 2.0，KB968930）。桌面快捷方式会改用系统自带的 cscript.exe（VBScript）创建；但 com2com / 网络路径探测和自动绑定调制解调器需要 PowerShell 2.0，没有它时这些步骤会失败并给出手动设置教程。', 'No usable Windows PowerShell detected (Windows XP / Vista need Windows PowerShell 2.0, KB968930). The desktop shortcut will be created with the built-in cscript.exe (VBScript); however com2com / network path probes and automatic modem binding need PowerShell 2.0 and will fail with a manual setup tutorial.') });
 
   try {
     const desktop = getDesktopDir();

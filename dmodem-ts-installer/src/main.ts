@@ -8,6 +8,7 @@ import { runPanel } from './panel-ui';
 import { applyCom2ComCore } from './com2com';
 import { runCheckUpdateCli } from './update';
 import { initUiLang, t, translate } from './i18n';
+import { appExecutablePath } from './runtime';
 
 function writeFatal(err: unknown): void {
   const file = path.join(os.tmpdir(), 'D-Modem-gui-fatal.log');
@@ -65,13 +66,13 @@ async function main(): Promise<void> {
     return;
   }
   if (args[0] === '--modem-worker') {
-    const dir = args[1] || path.dirname(process.execPath);
+    const dir = args[1] || path.dirname(appExecutablePath());
     process.exitCode = await runModemWorker(dir);
     return;
   }
   if (args[0] === '--com2com-apply') {
     // 由安装器通过 ShellExecute Verb=RunAs 启动的提权助手：安装 com2com 驱动、创建虚拟串口对并注册调制解调器。
-    const dir = args[1] || path.dirname(process.execPath);
+    const dir = args[1] || path.dirname(appExecutablePath());
     const resultFile = args[2] || '';
     try { const w0 = initWin32(); hideOwnedConsole(w0); } catch { /* 仅为隐藏控制台 */ }
     let result: Awaited<ReturnType<typeof applyCom2ComCore>> | null = null;
@@ -89,14 +90,15 @@ async function main(): Promise<void> {
   const w = initWin32();
   hideOwnedConsole(w);
   if (args[0] === '--panel') {
-    const dir = args[1] || path.dirname(process.execPath);
+    const dir = args[1] || path.dirname(appExecutablePath());
     runPanel(dir);
     return;
   }
   // 安装到目录后 exe 会改名为 D-Modem.exe；即使被直接双击（不带 --panel）也进入控制面板。
-  const isInstalledCopy = path.basename(process.execPath).toLowerCase() === 'd-modem.exe' && existsSync(path.join(path.dirname(process.execPath), 'config.env'));
+  const appExe = appExecutablePath();
+  const isInstalledCopy = path.basename(appExe).toLowerCase() === 'd-modem.exe' && existsSync(path.join(path.dirname(appExe), 'config.env'));
   if (isInstalledCopy) {
-    runPanel(path.dirname(process.execPath));
+    runPanel(path.dirname(appExe));
     return;
   }
   runInstaller();

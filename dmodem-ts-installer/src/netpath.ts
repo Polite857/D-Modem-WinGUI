@@ -9,8 +9,11 @@
  * 开启某一开关后，才允许把对应的接口作为 dmodemd 的绑定接口；系统代理
  * 则映射到 D-Modem 原生的 SIP 出站代理（SIP_PROXY）。
  */
+import * as os from 'node:os';
 import type { DModemConfig } from './types';
 import { t } from './i18n';
+import { windowsNeedsLegacyProbes } from './winver';
+import { LEGACY_NET_PROBE_SCRIPT } from './legacy-probes';
 
 export type PowerShellRunner = (script: string, timeoutMs?: number) => { ok: boolean; stdout: string; stderr: string; error?: string };
 export type AdapterKind = 'direct' | 'vpn' | 'ppp' | 'other';
@@ -97,9 +100,14 @@ export function parseNetProbeOutput(raw: string): NetProbe | null {
   } catch { return null; }
 }
 
-export function probeNet(runner: PowerShellRunner, timeoutMs = 30000): NetProbe {
+/** XP/Vista/7（及 32 位版本）用 PowerShell 2.0 兼容的 WMI 探测脚本；Windows 8+ x64 保持现代脚本。 */
+export function netProbeScriptFor(arch: string = process.arch, release: string = os.release()): string {
+  return windowsNeedsLegacyProbes(release, arch) ? LEGACY_NET_PROBE_SCRIPT : NET_PROBE_SCRIPT;
+}
+
+export function probeNet(runner: PowerShellRunner, timeoutMs = 30000, legacy: boolean = windowsNeedsLegacyProbes(os.release())): NetProbe {
   try {
-    const r = runner(NET_PROBE_SCRIPT, timeoutMs);
+    const r = runner(legacy ? LEGACY_NET_PROBE_SCRIPT : NET_PROBE_SCRIPT, timeoutMs);
     if (r.stdout) {
       const parsed = parseNetProbeOutput(r.stdout);
       if (parsed) return parsed;

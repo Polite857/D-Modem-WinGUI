@@ -5,10 +5,12 @@
  * 中文模式也会把“安装器/安装程序/安装向导”统一显示为产品名 D-Modem-WinGUI。
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import * as path from 'node:path';
 import { EN_CATALOG } from './i18n-catalog';
 
 export type UiLang = 'zh' | 'en';
+// main() 第一件事就是 initUiLang()（系统语言检测失败/空值默认英文）；此处初值只影响单测直接 import 时未初始化的状态。
 let currentLang: UiLang = 'zh';
 
 export function normalizeLang(raw: unknown): UiLang | null {
@@ -19,27 +21,103 @@ export function normalizeLang(raw: unknown): UiLang | null {
   return null;
 }
 
+/** 系统语言（BCP-47 区域名）归类：中文系 → zh（简体中文界面），其它任何非空语言 → en；空值 → null。 */
+export function langFromLocale(raw: unknown): UiLang | null {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'zh' || s.startsWith('zh-') || s.startsWith('zh_')) return 'zh';
+  return 'en';
+}
+
+/**
+ * Win32 LCID / LANGID（十进制数字，或注册表里的十六进制字符串，如 '00000804'）归类：
+ * 中文主语言 ID 为 0x04 → zh（覆盖 zh-CN 2052、zh-TW 1028、zh-HK 3076、zh-SG 4100、zh-MO 5124）；
+ * 其它非零语言 → en；0/空 → null。字符串同时兼容十进制（'2052'）与注册表十六进制（'00000804'）。
+ */
+export function langFromLcid(raw: unknown): UiLang | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return (Math.trunc(raw) & 0x3ff) === 4 ? 'zh' : 'en';
+  }
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  if (/^(0x)?[0-9a-f]+$/i.test(s)) {
+    const hex = parseInt(s.replace(/^0x/i, ''), 16);
+    const dec = /^[0-9]+$/.test(s) ? parseInt(s, 10) : NaN;
+    if ((hex & 0x3ff) === 4 || (Number.isFinite(dec) && (dec & 0x3ff) === 4)) return 'zh';
+    return (hex > 0 || Number.isFinite(dec)) ? 'en' : null;
+  }
+  return langFromLocale(s);
+}
+
+function classifySystemSignal(sig: unknown): UiLang | null {
+  if (typeof sig === 'number') return langFromLcid(sig);
+  const s = String(sig ?? '').trim();
+  if (!s) return null;
+  if (/^(0x)?[0-9a-f]+$/i.test(s) && s.length <= 8) return langFromLcid(s);
+  return langFromLocale(s);
+}
+
+/** 纯函数：按 DMODEM_LANG → ui-lang.txt → 系统语言信号 的优先级决定界面语言；无法获取时默认英文。 */
+export function resolveUiLang(sources: { env?: unknown; file?: unknown; system?: unknown[] }): UiLang {
+  const fromEnv = normalizeLang(sources.env);
+  if (fromEnv) return fromEnv;
+  const fromFile = normalizeLang(sources.file);
+  if (fromFile) return fromFile;
+  for (const sig of sources.system ?? []) {
+    const l = classifySystemSignal(sig);
+    if (l === 'zh') return 'zh';
+  }
+  return 'en';
+}
+
+function regQueryLocaleValue(key: string, value: string): string {
+  try {
+    const r = spawnSync('reg.exe', ['query', key, '/v', value], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+    if (r.status !== 0) return '';
+    for (const line of String(r.stdout || '').split(/\r?\n/)) {
+      const m = /^\s*(\S+)\s+REG_SZ\s+(.+?)\s*$/.exec(line);
+      if (m && m[1].toLowerCase() === value.toLowerCase()) return m[2].trim();
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function readRegistryLocaleSignals(): string[] {
+  const out: string[] = [];
+  const loc = regQueryLocaleValue('HKCU\\Control Panel\\International', 'Locale');
+  if (loc) out.push(loc);
+  const install = regQueryLocaleValue('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\Language', 'InstallLanguage');
+  if (install) out.push(install);
+  const def = regQueryLocaleValue('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\Language', 'Default');
+  if (def) out.push(def);
+  return out;
+}
+
 export function uiLangFilePath(): string {
   const base = process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || '', 'AppData', 'Local');
   return path.join(base, 'D-Modem', 'ui-lang.txt');
 }
 
+let systemLangSignalsCache: unknown[] | null = null;
+
+/** Windows XP 友好的系统语言信号：注册表 Locale / InstallLanguage / Default，再回退 Intl。 */
+export function collectSystemLangSignals(): unknown[] {
+  if (systemLangSignalsCache) return systemLangSignalsCache;
+  const out: unknown[] = [];
+  if (process.platform === 'win32') out.push(...readRegistryLocaleSignals());
+  try { const loc = Intl.DateTimeFormat().resolvedOptions().locale || ''; if (loc) out.push(loc); } catch { /* Intl 可能不可用 */ }
+  systemLangSignalsCache = out;
+  return out;
+}
+
+/** 测试用：清空系统语言信号缓存（例如模拟另一台机器）。 */
+export function resetSystemLangSignalsCache(): void { systemLangSignalsCache = null; }
+
 export function detectUiLang(): UiLang {
-  const fromEnv = normalizeLang(process.env.DMODEM_LANG);
-  if (fromEnv) return fromEnv;
-  try {
-    const p = uiLangFilePath();
-    if (existsSync(p)) { const l = normalizeLang(readFileSync(p, 'utf8')); if (l) return l; }
-  } catch { /* 读取失败时继续检测系统语言 */ }
-  try {
-    const loc = Intl.DateTimeFormat().resolvedOptions().locale || '';
-    const fromIntl = normalizeLang(loc);
-    if (fromIntl) return fromIntl;
-    // 只支持中文和英文：其他语种的 Windows（de-DE、ja-JP...）默认回退到英文，
-    // 而不是落到中文。空 locale 才按原来的中文默认。
-    if (loc.trim()) return 'en';
-  } catch { /* ignore */ }
-  return 'zh';
+  let fileRaw: string | undefined;
+  try { const p = uiLangFilePath(); if (existsSync(p)) fileRaw = readFileSync(p, 'utf8'); } catch { /* 读取失败时继续检测系统语言 */ }
+  return resolveUiLang({ env: process.env.DMODEM_LANG, file: fileRaw, system: collectSystemLangSignals() });
 }
 
 /** 在创建窗口前调用一次。priority 可强制覆盖（测试用）。返回最终语言。 */
