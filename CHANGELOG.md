@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.1 — 2026-12-28
+
+- SIP 401/407 authentication fix: libre v4.12.0's sip/auth.c aborted the entire multi-challenge response with ENOSYS when any WWW-Authenticate offered an unsupported algorithm (e.g. SHA-512-256), so INVITE only received an ACK and was never retried with Authorization. Patched via cmake/libre-sip-auth-multi-challenge.patch: unsupported algorithms are skipped, the strongest supported algorithm (SHA-256, else MD5) is used per realm, and exactly one Authorization header is sent. REGISTER, INVITE and other requests, plus MD5 fallback, are verified against a local simulated 401 UAS.
+- WinGUI drag hang/crash fix: replaced the GetMessageW + DispatchMessageW (Koffi callback) message loop with PeekMessageW + direct JS dispatch, replaced DefWindowProcW's nested modal move/size loop with capture-based SetWindowPos, and deferred nested modal dialogs to the outer JS loop. Measured drag reentrancy dropped from 4 nested Koffi callback levels / 79 nested WndProc calls to 0; 20 consecutive panel drags completed without hangs or UI errors.
+- Rebuilt both x64 and x86 dmodemd.exe payloads (libre patch applied), synchronized expected SHA-256 constants in src/core.ts and scripts/build.mjs, and rebuilt all three installers (56/56 tests pass).
+- Version synchronized to 2.2.1 across package.json, src/version.ts, generated user guides, release notes, and test assertions.
+
 ## 2.2.0 — 2026-12-25
 
 - Three distributions, exact file names: `D-Modem-Setup-x64.exe` (Windows Vista SP2+ x64, bundled Node Legacy v24.24.0 x64 SEA); `D-Modem-Setup-x86.exe` (Windows XP SP2+ x86, bundled Node Legacy v24.24.0 x86 SEA); `D-Modem-Setup-NoNode-x64.exe` (Windows Vista SP2+ x64 native launcher, no bundled Node.js: requires an installed Node.js 20.12+).
