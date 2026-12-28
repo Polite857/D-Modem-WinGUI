@@ -221,6 +221,12 @@ set(libre_PATCHES)
 if(DMODEM_CRYPTO STREQUAL "mbedtls")
 	list(APPEND libre_PATCHES ${CMAKE_CURRENT_LIST_DIR}/libre-mbedtls-aes.patch)
 endif()
+# (SIP 401/407 carrying multiple WWW-Authenticate challenges, e.g. SHA-256,
+#  SHA-512-256 and MD5: skip unsupported algorithms instead of aborting the
+#  whole response, and send one Authorization per realm with the strongest
+#  supported algorithm)
+list(APPEND libre_PATCHES
+	${CMAKE_CURRENT_LIST_DIR}/libre-sip-auth-multi-challenge.patch)
 if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
 	list(APPEND libre_PATCHES ${CMAKE_CURRENT_LIST_DIR}/../platforms/haiku/libre-haiku.patch)
 endif()
