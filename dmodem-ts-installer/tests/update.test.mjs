@@ -35,13 +35,13 @@ async function withServer(handler, fn) {
   }
 }
 
-test('当前版本为 v2.2.0，默认更新信息地址是 60008 下载站 dmodem.json', () => {
-  assert.equal(upd.APP_VERSION, '2.2.0');
-  assert.equal(upd.APP_VERSION_LABEL, 'v2.2.0');
+test('当前版本为 v2.2.1，默认更新信息地址是 60008 下载站 dmodem.json', () => {
+  assert.equal(upd.APP_VERSION, '2.2.1');
+  assert.equal(upd.APP_VERSION_LABEL, 'v2.2.1');
   assert.equal(upd.UPDATE_INFO_URL, 'https://sip.newageos.top:60008/download/dmodem.json');
   assert.equal(upd.UPDATE_DOWNLOAD_URL, 'https://sip.newageos.top:60008/download/D-Modem-Setup-x64.exe');
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '2.2.0');
+  assert.equal(pkg.version, '2.2.1');
 });
 
 test('版本号比较按数字逐段进行：2.0.10 比 2.0.9 新，v 前缀可用', () => {
@@ -54,7 +54,8 @@ test('版本号比较按数字逐段进行：2.0.10 比 2.0.9 新，v 前缀可�
   assert.equal(upd.isUpdateAvailable('2.1.1'), false);
   assert.equal(upd.isUpdateAvailable('2.1.2'), false);
   assert.equal(upd.isUpdateAvailable('2.2.0'), false);
-  assert.equal(upd.isUpdateAvailable('2.2.1'), true);
+  assert.equal(upd.isUpdateAvailable('2.2.1'), false);
+  assert.equal(upd.isUpdateAvailable('2.2.2'), true);
   assert.equal(upd.isUpdateAvailable('2.0.4', '2.0.3'), true);
   assert.equal(upd.isUpdateAvailable('2.0.3', '1.9.9'), true);
   assert.equal(upd.normalizeVersion('banana'), null);
@@ -92,7 +93,7 @@ test('dmodem.json 缺字段或格式错误时给出可展示的中文错误', ()
 test('更新弹窗文本包含当前/最新版本、发布时间和更新日志；无更新文本也说明已是最新', () => {
   const info = upd.parseUpdateInfo(JSON.stringify(goodMeta()));
   const available = upd.buildUpdateAvailableText(info);
-  assert.ok(available.includes('当前版本：v2.2.0'));
+  assert.ok(available.includes('当前版本：v2.2.1'));
   assert.ok(available.includes('最新版本：v2.1.0'));
   assert.ok(available.includes('发布时间：2026-12-21 09:30'));
   assert.ok(available.includes('• 新增自动更新检查'));
@@ -107,14 +108,14 @@ test('更新弹窗文本包含当前/最新版本、发布时间和更新日志�
 test('checkForUpdates: 读到更高版本时 updateAvailable=true（本地 HTTP 服务器）', async () => {
   await withServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(goodMeta({ version: '2.2.1' })));
+    res.end(JSON.stringify(goodMeta({ version: '2.2.2' })));
   }, async (base) => {
     const url = base + '/download/dmodem.json';
     const r = await upd.checkForUpdates(url);
     assert.equal(r.ok, true);
-    assert.equal(r.currentVersion, '2.2.0');
+    assert.equal(r.currentVersion, '2.2.1');
     assert.equal(r.sourceUrl, url);
-    assert.equal(r.info.version, '2.2.1');
+    assert.equal(r.info.version, '2.2.2');
     assert.equal(r.updateAvailable, true);
     assert.ok(!Number.isNaN(Date.parse(r.checkedAt)));
   });

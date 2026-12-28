@@ -150,8 +150,8 @@ test('日志文件尾读取同样再次脱敏；使用说明不含密码', () =>
     assert.ok(readmeEn.includes('D-Modem-Setup-NoNode-x64.exe'));
     assert.ok(readme.includes('Windows XP SP2 及以上 32 位 Windows'));
     assert.ok(readme.includes('D-Modem-Setup-NoNode-x64.exe'));
-    assert.ok(readme.includes('v2.2.0 更新'));
-    assert.ok(readmeEn.includes('v2.2.0 changes'));
+    assert.ok(readme.includes('v2.2.1 更新'));
+    assert.ok(readmeEn.includes('v2.2.1 changes'));
     assert.ok(readmeEn.includes('ATD07623453409-703'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
