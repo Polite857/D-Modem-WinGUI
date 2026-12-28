@@ -1,0 +1,181 @@
+diff --git a/cmake/libre.cmake b/cmake/libre.cmake
+--- a/cmake/libre.cmake
++++ b/cmake/libre.cmake
+@@ -221,6 +221,12 @@ set(libre_PATCHES)
+ if(DMODEM_CRYPTO STREQUAL "mbedtls")
+ 	list(APPEND libre_PATCHES ${CMAKE_CURRENT_LIST_DIR}/libre-mbedtls-aes.patch)
+ endif()
++# (SIP 401/407 carrying multiple WWW-Authenticate challenges, e.g. SHA-256,
++#  SHA-512-256 and MD5: skip unsupported algorithms instead of aborting the
++#  whole response, and send one Authorization per realm with the strongest
++#  supported algorithm)
++list(APPEND libre_PATCHES
++	${CMAKE_CURRENT_LIST_DIR}/libre-sip-auth-multi-challenge.patch)
+ if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+ 	list(APPEND libre_PATCHES ${CMAKE_CURRENT_LIST_DIR}/../platforms/haiku/libre-haiku.patch)
+ endif()
+diff --git a/cmake/libre-sip-auth-multi-challenge.patch b/cmake/libre-sip-auth-multi-challenge.patch
+new file mode 100644
+--- /dev/null
++++ b/cmake/libre-sip-auth-multi-challenge.patch
+@@ -0,0 +1,160 @@
++diff --git a/src/sip/auth.c b/src/sip/auth.c
++--- a/src/sip/auth.c
+++++ b/src/sip/auth.c
++@@ -36,6 +36,7 @@ struct sip_auth {
++ 	void *arg;
++ 	bool ref;
++ 	int err;
+++	unsigned int supported;
++ };
++ 
++ 
++@@ -153,13 +154,35 @@ out:
++ }
++ 
++ 
++-static bool cmp_handler(struct le *le, void *arg)
+++/* Strength of a supported digest algorithm: 0 means unsupported. */
+++static unsigned int algorithm_rank(const struct pl *algorithm)
+++{
+++	if (!pl_strcasecmp(algorithm, "sha-256"))
+++		return 2;
+++	if (!pl_strcasecmp(algorithm, "md5"))
+++		return 1;
+++	return 0;
+++}
+++
+++static bool cmp_existing_handler(struct le *le, void *arg)
++ {
++ 	struct realm *realm = le->data;
++ 	struct pl *chrealm = arg;
++ 
++-	/* handle multiple authenticate headers with equal realm value */
++-	if (realm->nc == 1)
+++	/* a realm already used by a previous request (stale nonce refresh) */
+++	if (realm->nc <= 1)
+++		return false;
+++
+++	return 0 == pl_strcasecmp(chrealm, realm->realm);
+++}
+++
+++/* a realm created for this very response: deduplicate multiple challenges */
+++static bool cmp_fresh_handler(struct le *le, void *arg)
+++{
+++	struct realm *realm = le->data;
+++	struct pl *chrealm = arg;
+++
+++	if (realm->nc != 1)
++ 		return false;
++ 
++ 	return 0 == pl_strcasecmp(chrealm, realm->realm);
++@@ -172,6 +195,9 @@ static bool auth_handler(const struct sip_hdr *hdr, const struct sip_msg *msg,
++ 	struct httpauth_digest_chall ch;
++ 	struct sip_auth *auth = arg;
++ 	struct realm *realm   = NULL;
+++	struct pl algorithm;
+++	unsigned int rank;
+++	bool owned = false;
++ 	int err;
++ 	(void)msg;
++ 
++@@ -183,14 +209,20 @@ static bool auth_handler(const struct sip_hdr *hdr, const struct sip_msg *msg,
++ 	if (!pl_isset(&ch.algorithm))
++ 		pl_set_str(&ch.algorithm, "MD5");
++ 
++-	if (pl_strcasecmp(&ch.algorithm, "md5") &&
++-	    pl_strcasecmp(&ch.algorithm, "sha-256")) {
++-		err = ENOSYS;
++-		goto out;
+++	rank = algorithm_rank(&ch.algorithm);
+++	if (!rank) {
+++		/* Skip unsupported algorithms (e.g. SHA-512-256) instead of
+++		   aborting the whole 401/407 with multiple challenges: a later
+++		   SHA-256 or MD5 challenge for the same realm is still usable. */
+++		return false;
++ 	}
++ 
++-	realm = list_ledata(list_apply(&auth->realml, true, cmp_handler,
+++	realm = list_ledata(list_apply(&auth->realml, true, cmp_existing_handler,
++ 				       &ch.realm));
+++	if (!realm) {
+++		realm = list_ledata(list_apply(&auth->realml, true,
+++					       cmp_fresh_handler, &ch.realm));
+++	}
++ 	if (!realm) {
++ 		realm = mem_zalloc(sizeof(*realm), realm_destructor);
++ 		if (!realm) {
++@@ -199,6 +231,7 @@ static bool auth_handler(const struct sip_hdr *hdr, const struct sip_msg *msg,
++ 		}
++ 
++ 		list_append(&auth->realml, &realm->le, realm);
+++		owned = true;
++ 
++ 		err = pl_strdup(&realm->realm, &ch.realm);
++ 		if (err)
++@@ -214,11 +247,25 @@ static bool auth_handler(const struct sip_hdr *hdr, const struct sip_msg *msg,
++ 			goto out;
++ 	}
++ 	else {
++-		if (!pl_isset(&ch.stale) || pl_strcasecmp(&ch.stale, "true")) {
+++		pl_set_str(&algorithm, realm->algorithm);
+++
+++		if (realm->nc > 1 &&
+++		    (!pl_isset(&ch.stale) ||
+++		     pl_strcasecmp(&ch.stale, "true"))) {
++ 			err = EAUTH;
++ 			goto out;
++ 		}
++ 
+++		/* One Authorization header per realm: prefer the strongest
+++		   supported algorithm offered in this response. */
+++		if (rank <= algorithm_rank(&algorithm))
+++			return false;
+++
+++		realm->algorithm = mem_deref(realm->algorithm);
+++		err = pl_strdup(&realm->algorithm, &ch.algorithm);
+++		if (err)
+++			goto out;
+++
++ 		realm->nonce	 = mem_deref(realm->nonce);
++ 		realm->qop	 = mem_deref(realm->qop);
++ 		realm->opaque	 = mem_deref(realm->opaque);
++@@ -235,9 +282,12 @@ static bool auth_handler(const struct sip_hdr *hdr, const struct sip_msg *msg,
++ 	if (pl_isset(&ch.opaque))
++ 		err |= pl_strdup(&realm->opaque, &ch.opaque);
++ 
+++	++auth->supported;
+++
++ out:
++ 	if (err) {
++-		mem_deref(realm);
+++		if (owned)
+++			mem_deref(realm);
++ 		auth->err = err;
++ 		return true;
++ 	}
++@@ -259,15 +309,20 @@ int sip_auth_authenticate(struct sip_auth *auth, const struct sip_msg *msg)
++ 	if (!auth || !msg)
++ 		return EINVAL;
++ 
+++	auth->err = 0;
+++	auth->supported = 0;
+++
++ 	if (sip_msg_hdr_apply(msg, true, SIP_HDR_WWW_AUTHENTICATE,
++ 			      auth_handler, auth))
++ 		return auth->err;
++ 
++-	if (sip_msg_hdr_apply(msg, true, SIP_HDR_PROXY_AUTHENTICATE,
++-			      auth_handler, auth))
++-		return auth->err;
+++	if (!auth->supported) {
+++		if (sip_msg_hdr_apply(msg, true, SIP_HDR_PROXY_AUTHENTICATE,
+++				      auth_handler, auth))
+++			return auth->err;
+++	}
++ 
++-	return 0;
+++	return auth->supported ? 0 : ENOSYS;
++ }
++ 
++ 
