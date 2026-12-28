@@ -28,8 +28,8 @@ import { parseWindowsRelease, windowsReleaseSupported, windowsReleaseName, windo
 export { windowsReleaseSupported, windowsReleaseName, windowsNeedsLegacyProbes, windowsXpServicePackSupported } from './winver';
 
 export { APP_VERSION, APP_VERSION_LABEL };
-export const EXPECTED_DMODEM_SHA256_X64 = 'e42e255d8cac7808c198d9903b470332c4b71c2381152470fda6f8f5a7b57427';
-export const EXPECTED_DMODEM_SHA256_X86 = '28d65857f0330f0d43265e2131e96a7ae2d0b34f5ccf72df6f952575910c630a';
+export const EXPECTED_DMODEM_SHA256_X64 = '54e58599f463a31c01c9c4973234fcdd3286207dc22b5613416d8b350540ae14';
+export const EXPECTED_DMODEM_SHA256_X86 = 'e65083dd5671929ca4112c734f261594c001cc8ef81151ded5b69756e2e8df9a';
 /** 兼容旧引用：x64 主负载的哈希（v2.1.1 常量名）。新代码用 expectedDmodemdSha256()。 */
 export const EXPECTED_DMODEM_SHA256 = EXPECTED_DMODEM_SHA256_X64;
 export function expectedDmodemdSha256(arch: string = process.arch): string {
@@ -1109,6 +1109,14 @@ export function buildReadme(c: DModemConfig): string {
     '• 早期媒体拨号串 07623453409-703 的 INVITE 被叫号码是 07623453409，3 个 DTMF 数字 7、0、3 依次发送，',
     '  不会再拼成 07623453409703。',
     '',
+    'v2.2.1 更新（SIP 401 多算法 SHA-2 鉴权修复 / WinGUI 拖动卡死与崩溃修复）',
+    '------------------------------------------------------------------',
+    '• SIP 401/407 鉴权：服务器同时给出 SHA-256、SHA-512-256、MD5 等多条 WWW-Authenticate 时，',
+    '  不再因不支持 SHA-512-256 而放弃整个质询；跳过不支持的算法，按最强支持算法（优先 SHA-256，',
+    '  否则 MD5）计算 Digest 并带 Authorization 重发 INVITE / REGISTER / 其它请求，每个 realm 只发一条。',
+    '• WinGUI 窗口：消息循环改为 PeekMessageW + JS 直接分派，标题栏拖动/缩放改为捕获式 SetWindowPos，',
+    '  不再让 DefWindowProcW 在 Koffi 回调内启动嵌套模态循环；嵌套模态对话框延迟处理，避免卡死与崩溃。',
+    '',
     'v2.2.0 更新（Windows XP SP2+ / Windows Vista SP2+ / 三个发行版本 / 自动语言）',
     '--------------------------------------------------------------------------',
     '• 三个发行版本（文件名精确为）：',
@@ -1130,7 +1138,8 @@ export function buildReadme(c: DModemConfig): string {
     '  Node Legacy 是兼容较旧 Windows 的真实 Node.js 24 构建，不是 QuickWin 或兼容层；本程序仍需要 64 位 Windows。',
     '• 控制面板底部新增“JavaScript 启动方式”，显示内置 Node Legacy 与探测到的外部 Node.js / Bun 版本；',
     '  “检测外部 JS 引擎”可重新扫描。外部引擎只做只读展示，不会替换当前进程，也不会改变启动方式。',
-    '• 系统要求（v2.2.0）：x64 版本要求 Windows Vista SP2+ x64；x86 版本要求 Windows XP SP2+ x86（之后的 32 位 Windows 也可）。',
+    '• 系统要求（v2.2.1，沿用 v2.2.0）：x64 版本要求 Windows Vista SP2+ x64；x86 版本要求 Windows XP SP2+ x86（之后的 32 位 Windows 也可）。',
+    '• 系统要求（v2.2.1，沿用 v2.2.0）：x64 版本要求 Windows Vista SP2+ x64；x86 版本要求 Windows XP SP2+ x86（之后的 32 位 Windows 也可）。',
     '  Windows XP / Vista / 7 的探测脚本降级为 PowerShell 2.0 兼容实现；不满足要求时安装向导会检查并拒绝。',
     '• English 界面覆盖安装向导、控制面板、更新提示和运行状态；长英文会自动缩小字号或改为更短的英文。',
     '',
@@ -1261,6 +1270,16 @@ export function buildReadmeEn(c: DModemConfig): string {
     'System requirements: x64 builds need Windows Vista SP2 or later x64; the x86 build needs Windows XP SP2 or',
     'later x86 (also later 32-bit Windows). The probes fall back to PowerShell 2.0 compatible WMI / registry',
     'implementations on XP, Vista and 7. The x86 build refuses to run on 64-bit Windows under WOW64.',
+    '',
+    'v2.2.1 changes (SIP 401 multi-algorithm SHA-2 auth / WinGUI drag hang and crash fix)',
+    '------------------------------------------------------------------------------------------',
+    '• SIP 401/407 authentication: when a server offers multiple WWW-Authenticate challenges',
+    '  (SHA-256, SHA-512-256, MD5), unsupported algorithms are skipped instead of aborting the',
+    '  whole challenge; the strongest supported algorithm (SHA-256, else MD5) is used to compute',
+    '  the Digest and resend INVITE / REGISTER / other requests with a single Authorization per realm.',
+    '• WinGUI window: the message loop uses PeekMessageW plus direct JS dispatch, and title-bar',
+    '  move/size uses capture-based SetWindowPos instead of DefWindowProcW modal loops inside a',
+    '  Koffi callback; nested modal dialogs are deferred to prevent hangs and crashes.',
     '',
     'v2.2.0 changes (Windows XP SP2+ / Windows Vista SP2+ / three distributions / automatic language)',
     '------------------------------------------------------------------------------------------------',

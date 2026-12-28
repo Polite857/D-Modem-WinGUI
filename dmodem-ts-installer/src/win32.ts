@@ -11,6 +11,7 @@ export interface Win32Api {
   WNDCLASSEXW: any;
   MSG: any;
   RECT: any;
+  POINT: any;
   GetModuleHandleW: (p: any) => number;
   GetDpiForSystem: () => number;
   GetDpiForWindow: (hwnd: number) => number;
@@ -26,6 +27,8 @@ export interface Win32Api {
   ShowWindow: (hwnd: number, cmd: number) => number;
   UpdateWindow: (hwnd: number) => number;
   GetMessageW: (msg: any, hwnd: number, min: number, max: number) => number;
+  PeekMessageW: (msg: any, hwnd: number, min: number, max: number, remove: number) => number;
+  WaitMessage: () => void;
   TranslateMessage: (msg: any) => number;
   DispatchMessageW: (msg: any) => number;
   PostQuitMessage: (code: number) => void;
@@ -37,6 +40,10 @@ export interface Win32Api {
   EnableWindow: (hwnd: number, enable: number) => number;
   SetFocus: (hwnd: number) => number;
   SetForegroundWindow: (hwnd: number) => number;
+  SetCapture: (hwnd: number) => number;
+  ReleaseCapture: () => number;
+  GetCursorPos: (out: any) => number;
+  GetWindowRect: (hwnd: number, out: any) => number;
   MessageBoxW: (hwnd: number, text: string, caption: string, type: number) => number;
   SetTimer: (hwnd: number, id: number, ms: number, cb: any) => number;
   KillTimer: (hwnd: number, id: number) => number;
@@ -99,7 +106,7 @@ export function initWin32(): Win32Api {
   });
 
   const result: Win32Api = {
-    k, user32, gdi32, kernel32, comctl32, WndProcProto, WNDCLASSEXW, MSG: k.type('MSG'), RECT: k.type('RECT'),
+    k, user32, gdi32, kernel32, comctl32, WndProcProto, WNDCLASSEXW, MSG: k.type('MSG'), RECT: k.type('RECT'), POINT: k.type('POINT'),
     GetModuleHandleW: kernel32.func('uintptr_t __stdcall GetModuleHandleW(void *lpModuleName)'),
     GetDpiForSystem: optionalFunc(user32, 'uint __stdcall GetDpiForSystem()', () => 96),
     GetDpiForWindow: optionalFunc(user32, 'uint __stdcall GetDpiForWindow(uintptr_t hwnd)', () => 96),
@@ -115,6 +122,8 @@ export function initWin32(): Win32Api {
     ShowWindow: user32.func('int __stdcall ShowWindow(uintptr_t hwnd, int cmd)'),
     UpdateWindow: user32.func('int __stdcall UpdateWindow(uintptr_t hwnd)'),
     GetMessageW: user32.func('int __stdcall GetMessageW(_Out_ MSG *msg, uintptr_t hwnd, uint min, uint max)'),
+    PeekMessageW: user32.func('int __stdcall PeekMessageW(_Out_ MSG *msg, uintptr_t hwnd, uint min, uint max, uint wRemoveMsg)'),
+    WaitMessage: user32.func('void __stdcall WaitMessage()'),
     TranslateMessage: user32.func('int __stdcall TranslateMessage(MSG *msg)'),
     DispatchMessageW: user32.func('intptr_t __stdcall DispatchMessageW(MSG *msg)'),
     PostQuitMessage: user32.func('void __stdcall PostQuitMessage(int code)'),
@@ -126,6 +135,10 @@ export function initWin32(): Win32Api {
     EnableWindow: user32.func('int __stdcall EnableWindow(uintptr_t hwnd, int enable)'),
     SetFocus: user32.func('uintptr_t __stdcall SetFocus(uintptr_t hwnd)'),
     SetForegroundWindow: user32.func('int __stdcall SetForegroundWindow(uintptr_t hwnd)'),
+    SetCapture: user32.func('uintptr_t __stdcall SetCapture(uintptr_t hWnd)'),
+    ReleaseCapture: user32.func('int __stdcall ReleaseCapture()'),
+    GetCursorPos: user32.func('int __stdcall GetCursorPos(_Out_ POINT *lpPoint)'),
+    GetWindowRect: user32.func('int __stdcall GetWindowRect(uintptr_t hWnd, _Out_ RECT *lpRect)'),
     MessageBoxW: user32.func('int __stdcall MessageBoxW(uintptr_t hwnd, const wchar_t *text, const wchar_t *caption, uint type)'),
     SetTimer: user32.func('uintptr_t __stdcall SetTimer(uintptr_t hwnd, uintptr_t id, uint ms, void *cb)'),
     KillTimer: user32.func('int __stdcall KillTimer(uintptr_t hwnd, uintptr_t id)'),
@@ -166,6 +179,14 @@ export const C = {
   SW_SHOW: 5, SW_HIDE: 0,
   WM_DESTROY: 0x0002, WM_CLOSE: 0x0010, WM_COMMAND: 0x0111, WM_TIMER: 0x0113, WM_SETFONT: 0x0030,
   WM_CTLCOLORSTATIC: 0x0138, WM_CTLCOLOREDIT: 0x0133, WM_GETMINMAXINFO: 0x0024,
+  WM_QUIT: 0x0012, WM_KEYDOWN: 0x0100, WM_CHAR: 0x0102, WM_SYSKEYDOWN: 0x0104,
+  WM_SYSCOMMAND: 0x0112, WM_NCLBUTTONDOWN: 0x00A1, WM_NCLBUTTONDBLCLK: 0x00A3,
+  WM_MOUSEMOVE: 0x0200, WM_LBUTTONUP: 0x0202, WM_CAPTURECHANGED: 0x0215,
+  WM_ENTERSIZEMOVE: 0x0231, WM_EXITSIZEMOVE: 0x0232, WM_APP: 0x8000,
+  HTCAPTION: 2, HTLEFT: 10, HTRIGHT: 11, HTTOP: 12, HTTOPLEFT: 13, HTTOPRIGHT: 14,
+  HTBOTTOM: 15, HTBOTTOMLEFT: 16, HTBOTTOMRIGHT: 17,
+  SC_SIZE: 0xF000, SC_MOVE: 0xF010, SC_MOUSEMENU: 0xF090, SC_KEYMENU: 0xF100,
+  PM_REMOVE: 0x0001, SW_RESTORE: 9, SW_MAXIMIZE: 3,
   BN_CLICKED: 0, CBN_SELCHANGE: 1,
   BM_SETCHECK: 0x00f1, BM_GETCHECK: 0x00f0,
   CB_ADDSTRING: 0x0143, CB_SETCURSEL: 0x014e, CB_GETCURSEL: 0x0147, CB_GETCOUNT: 0x0146,

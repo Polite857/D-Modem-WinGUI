@@ -66,6 +66,15 @@ export class NativeWindow {
   private running = false;
   private measureApi: any = null;
   private uiErrorFile = path.join(os.tmpdir(), 'dmodem-ui-error-' + process.pid + '.log');
+  /** v2.2.1: own capture-based move/size state; never run DefWindowProcW's modal drag loop. */
+  private dragState: {
+    mode: 'move' | 'size'; edge: number;
+    startX: number; startY: number;
+    left: number; top: number; right: number; bottom: number;
+  } | null = null;
+  /** Nested modal dialogs are deferred to the outer JS loop to bound Koffi callback depth. */
+  private modalDepth = 0;
+  private deferredDialogs: Array<{ text: string; caption: string; flags: number }> = [];
 
   constructor(opts: NativeWindowOptions) {
     this.w = initWin32();
@@ -98,7 +107,7 @@ export class NativeWindow {
     const x = work.left + Math.max(0, Math.floor((workW - this.width) / 2));
     const y = work.top + Math.max(0, Math.floor((workH - this.height) / 2));
 
-    this.wndProcPtr = this.w.k.register((hwnd: any, msg: number, wParam: any, lParam: any) => this.windowProc(num(hwnd), msg, num(wParam), num(lParam)), this.w.k.pointer(this.w.WndProcProto));
+    this.wndProcPtr = this.w.k.register((hwnd: any, msg: number, wParam: any, lParam: any) => this.windowProc(num(hwnd), msg, num(wParam), num(lParam), true), this.w.k.pointer(this.w.WndProcProto));
     const wc = {
       cbSize: this.w.k.sizeof(this.w.WNDCLASSEXW), style: 0, lpfnWndProc: this.wndProcPtr,
       cbClsExtra: 0, cbWndExtra: 0, hInstance: this.hInstance, hIcon: num(this.w.LoadIconW(this.hInstance, 1)),
@@ -320,7 +329,18 @@ export class NativeWindow {
   }
 
   messageBox(text: string, caption = this.title, flags = C.MB_OK | C.MB_ICONINFORMATION): number {
-    return num(this.w.MessageBoxW(this.hwnd, translate(text), translate(caption), flags));
+    // v2.2.1: MessageBoxW runs a nested Win32 modal loop. If we are already
+    // inside one (or inside a Koffi callback chain), defer it to the outer
+    // JS message loop so native callback frames never stack up.
+    if (this.modalDepth > 0) {
+      this.deferredDialogs.push({ text, caption, flags });
+      if (this.hwnd) this.w.PostMessageW(this.hwnd, C.WM_APP + 1, 0, 0);
+      return 0;
+    }
+    this.modalDepth++;
+    try {
+      return num(this.w.MessageBoxW(this.hwnd, translate(text), translate(caption), flags));
+    } finally { this.modalDepth--; }
   }
 
   confirm(text: string, caption = this.title): boolean {
@@ -353,9 +373,17 @@ export class NativeWindow {
     for (const each of more) { if (Array.isArray(each)) ids.push(...each); else ids.push(each); }
   }
 
-  private windowProc(hwnd: number, msg: number, wParam: number, lParam: number): number {
+  private windowProc(hwnd: number, msg: number, wParam: number, lParam: number, fromNative = false): number {
     try {
       if (!this.hwnd) this.hwnd = hwnd;
+      // v2.2.1: if this WndProc was invoked from a native callback (another
+      // modal loop is already pumping messages), never call DefWindowProcW
+      // for a message that starts yet another modal loop; post it to the
+      // outer JS loop instead.
+      if (fromNative && this.isModalLoopMessage(msg, wParam)) {
+        this.w.PostMessageW(hwnd, msg, wParam, lParam);
+        return 0;
+      }
       switch (msg) {
         case C.WM_COMMAND: {
           const id = wParam & 0xffff;
@@ -377,16 +405,126 @@ export class NativeWindow {
           if (!allow) return 0;
           return num(this.w.DefWindowProcW(hwnd, msg, wParam, lParam));
         }
+        case C.WM_APP + 1:
+          this.flushDeferredDialogs();
+          return 0;
+        case C.WM_NCLBUTTONDOWN: {
+          if (this.beginDrag(hwnd, wParam & 0xffff)) return 0;
+          return num(this.w.DefWindowProcW(hwnd, msg, wParam, lParam));
+        }
+        case C.WM_NCLBUTTONDBLCLK: {
+          if ((wParam & 0xffff) === C.HTCAPTION) {
+            this.w.ShowWindow(hwnd, this.isMaximizedWindow(hwnd) ? C.SW_RESTORE : C.SW_MAXIMIZE);
+            return 0;
+          }
+          return num(this.w.DefWindowProcW(hwnd, msg, wParam, lParam));
+        }
+        case C.WM_SYSCOMMAND: {
+          const sc = wParam & 0xfff0;
+          if (sc === C.SC_MOVE || sc === C.SC_SIZE) {
+            if (this.beginDrag(hwnd, sc === C.SC_MOVE ? C.HTCAPTION : C.HTBOTTOMRIGHT)) return 0;
+          }
+          return num(this.w.DefWindowProcW(hwnd, msg, wParam, lParam));
+        }
+        case C.WM_MOUSEMOVE:
+          if (this.dragState) { this.updateDrag(); return 0; }
+          break;
+        case C.WM_LBUTTONUP:
+          if (this.dragState) { this.endDrag(); return 0; }
+          break;
+        case C.WM_CAPTURECHANGED:
+          this.dragState = null;
+          break;
         case C.WM_CTLCOLORSTATIC: return this.ctlColor(num(wParam), num(lParam), true);
         case C.WM_CTLCOLOREDIT: return this.ctlColor(num(wParam), num(lParam), false);
         default: return num(this.w.DefWindowProcW(hwnd, msg, wParam, lParam));
       }
+      return 0;
     } catch (err) {
       this.reportUiError(err);
       return 0;
     }
   }
 
+  /** Messages for which DefWindowProcW would enter a nested Win32 modal loop. */
+  private isModalLoopMessage(msg: number, wParam: number): boolean {
+    if (msg === C.WM_NCLBUTTONDOWN || msg === C.WM_NCLBUTTONDBLCLK) return true;
+    if (msg === C.WM_SYSCOMMAND) {
+      const sc = wParam & 0xfff0;
+      return sc === C.SC_MOVE || sc === C.SC_SIZE || sc === C.SC_MOUSEMENU || sc === C.SC_KEYMENU;
+    }
+    return false;
+  }
+
+  /** Capture-based move/size: replaces DefWindowProcW's modal move/size loop. */
+  private beginDrag(hwnd: number, hit: number): boolean {
+    const isCaption = hit === C.HTCAPTION;
+    const isEdge = hit >= C.HTLEFT && hit <= C.HTBOTTOMRIGHT;
+    if (!isCaption && !isEdge) return false;
+    const pt = { x: 0, y: 0 };
+    const rc = { left: 0, top: 0, right: 0, bottom: 0 };
+    try {
+      if (!num(this.w.GetCursorPos(pt)) || !num(this.w.GetWindowRect(hwnd, rc))) return false;
+      this.dragState = {
+        mode: isCaption ? 'move' : 'size', edge: hit,
+        startX: pt.x, startY: pt.y,
+        left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom,
+      };
+      this.w.SetCapture(hwnd);
+      return true;
+    } catch { this.dragState = null; return false; }
+  }
+
+  private updateDrag(): void {
+    const d = this.dragState;
+    if (!d) return;
+    const pt = { x: 0, y: 0 };
+    try {
+      if (!num(this.w.GetCursorPos(pt))) return;
+      const dx = pt.x - d.startX;
+      const dy = pt.y - d.startY;
+      if (d.mode === 'move') {
+        this.w.SetWindowPos(this.hwnd, 0, d.left + dx, d.top + dy, 0, 0,
+          C.SWP_NOSIZE | C.SWP_NOZORDER | C.SWP_NOACTIVATE);
+        return;
+      }
+      const minW = Math.max(200, Math.round(this.baseWidth * this.scale * 0.45));
+      const minH = Math.max(160, Math.round(this.baseHeight * this.scale * 0.35));
+      const edge = d.edge;
+      const grabLeft = edge === C.HTLEFT || edge === C.HTTOPLEFT || edge === C.HTBOTTOMLEFT;
+      const grabRight = edge === C.HTRIGHT || edge === C.HTTOPRIGHT || edge === C.HTBOTTOMRIGHT;
+      const grabTop = edge === C.HTTOP || edge === C.HTTOPLEFT || edge === C.HTTOPRIGHT;
+      const grabBottom = edge === C.HTBOTTOM || edge === C.HTBOTTOMLEFT || edge === C.HTBOTTOMRIGHT;
+      let l = d.left, t = d.top, r = d.right, b = d.bottom;
+      if (grabLeft) l = Math.min(d.left + dx, r - minW);
+      if (grabRight) r = Math.max(d.right + dx, l + minW);
+      if (grabTop) t = Math.min(d.top + dy, b - minH);
+      if (grabBottom) b = Math.max(d.bottom + dy, t + minH);
+      this.w.SetWindowPos(this.hwnd, 0, l, t, r - l, b - t, C.SWP_NOZORDER | C.SWP_NOACTIVATE);
+    } catch { /* ignore transient FFI errors during drag */ }
+  }
+
+  private endDrag(): void {
+    this.dragState = null;
+    try { this.w.ReleaseCapture(); } catch { /* ignore */ }
+  }
+
+  private isMaximizedWindow(hwnd: number): boolean {
+    try {
+      const rc = { left: 0, top: 0, right: 0, bottom: 0 };
+      if (!num(this.w.GetWindowRect(hwnd, rc))) return false;
+      const scrW = num(this.w.GetSystemMetrics(C.SM_CXSCREEN)) || 1920;
+      const scrH = num(this.w.GetSystemMetrics(C.SM_CYSCREEN)) || 1080;
+      return rc.left <= 0 && rc.top <= 0 && rc.right >= scrW && rc.bottom >= scrH;
+    } catch { return false; }
+  }
+
+  private flushDeferredDialogs(): void {
+    const next = this.deferredDialogs.shift();
+    if (!next) return;
+    try { this.messageBox(next.text, next.caption, next.flags); } catch { /* ignore */ }
+    if (this.deferredDialogs.length && this.hwnd) this.w.PostMessageW(this.hwnd, C.WM_APP + 1, 0, 0);
+  }
   private ctlColor(hdc: number, ctrlHwnd: number, _isStatic: boolean): number {
     const id = this.hwndToId.get(ctrlHwnd);
     this.w.SetBkMode(hdc, C.TRANSPARENT);
@@ -399,7 +537,7 @@ export class NativeWindow {
     const message = err instanceof Error ? (err.stack || err.message) : String(err);
     const shortMessage = err instanceof Error ? err.message : String(err);
     try { appendFileSync(this.uiErrorFile, new Date().toISOString() + ' ' + message + '\r\n', 'utf8'); } catch { /* ignore */ }
-    try { this.w.MessageBoxW(this.hwnd, '操作未能完成：' + shortMessage, this.title, C.MB_OK | C.MB_ICONERROR); } catch { /* ignore */ }
+    try { this.messageBox('操作未能完成：' + shortMessage, this.title, C.MB_OK | C.MB_ICONERROR); } catch { /* ignore */ }
   }
 
   runMessageLoop(): number {
@@ -408,14 +546,26 @@ export class NativeWindow {
     try {
       for (;;) {
         const msg: any = {};
-        const r = num(this.w.GetMessageW(msg, 0, 0, 0));
-        if (r === 0) break;
+        // v2.2.1: PeekMessageW + direct JS dispatch (no DispatchMessageW FFI
+        // frame). The registered Koffi WndProc is only entered from Win32
+        // itself (e.g. a modal dialog), so callback nesting stays bounded.
+        const r = num(this.w.PeekMessageW(msg, 0, 0, 0, C.PM_REMOVE));
+        if (r === 0) {
+          if (num(msg.message) === C.WM_QUIT) break;
+          this.w.WaitMessage();
+          continue;
+        }
         if (r === -1) { result = 1; break; }
         try {
-          if (num(this.w.IsDialogMessageW(this.hwnd, msg)) !== 0) continue;
+          // IsDialogMessageW is only for keyboard navigation (Tab/Enter/Esc);
+          // passing mouse or SysCommand messages to it can SendMessage them
+          // back through the Koffi callback and defeat the deferral guard.
+          const m = num(msg.message);
+          if ((m === C.WM_KEYDOWN || m === C.WM_SYSKEYDOWN || m === C.WM_CHAR) &&
+              num(this.w.IsDialogMessageW(this.hwnd, msg)) !== 0) continue;
         } catch { /* 继续普通分派 */ }
         this.w.TranslateMessage(msg);
-        this.w.DispatchMessageW(msg);
+        this.windowProc(num(msg.hwnd), num(msg.message), num(msg.wParam), num(msg.lParam), false);
         if (!this.running) break;
       }
     } finally {
