@@ -22,8 +22,8 @@ const only = String(process.env.DMODEM_TARGETS || '').split(',').map((x) => x.tr
 const want = (id) => only.length === 0 || only.includes(id);
 log('构建目标:', only.length ? only.join(', ') : 'x64, x86, nonode（全部）');
 
-const EXPECTED_X64 = 'e42e255d8cac7808c198d9903b470332c4b71c2381152470fda6f8f5a7b57427';
-const EXPECTED_X86 = '28d65857f0330f0d43265e2131e96a7ae2d0b34f5ccf72df6f952575910c630a';
+const EXPECTED_X64 = '54e58599f463a31c01c9c4973234fcdd3286207dc22b5613416d8b350540ae14';
+const EXPECTED_X86 = 'e65083dd5671929ca4112c734f261594c001cc8ef81151ded5b69756e2e8df9a';
 const EXPECTED_KOFFI_XP = '55f962c7c29b3b2621e63849c34e69d59090fcaed5144da7ae7aa8e61c1746fc';
 
 const dmodemdX64 = path.join(root, 'payload', 'dmodemd.exe');
