@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { APP_VERSION, APP_VERSION_LABEL } from './version';
-import { appExecutablePath } from './runtime';
+import { appSelfLaunchArgs } from './runtime';
 
 export { APP_VERSION, APP_VERSION_LABEL };
 
@@ -261,12 +261,20 @@ export class UpdateCheckRunner {
     let child: ReturnType<typeof spawn>;
     try {
       // NoNode 启动器模式下 process.execPath 是 node.exe；要启动应用自己（启动器）。
-      child = spawn(appExecutablePath(), ['--check-update', out, updateInfoUrl()], { windowsHide: true, stdio: 'ignore' });
+      const launch = appSelfLaunchArgs(['--check-update', out, updateInfoUrl()]);
+      child = spawn(launch.exe, launch.args, { windowsHide: true, stdio: 'ignore' });
       child.on('error', () => { /* 子进程失败时由超时分支给出错误 */ });
       child.unref();
     } catch { return false; }
     this.outFile = out; this.manual = manual; this.startedAt = Date.now(); this.child = child;
     return true;
+  }
+
+  /** 窗口销毁时终止仍在运行的检查子进程并清理临时结果文件。 */
+  dispose(): void {
+    if (this.child) { try { this.child.kill(); } catch { /* ignore */ } this.child = null; }
+    if (this.outFile) { try { rmSync(this.outFile, { force: true }); } catch { /* ignore */ } this.outFile = null; }
+    this.manual = false;
   }
 
   /** 每 ~250ms 由 WM_TIMER 调用；有结果或已超时时返回一次，其余时候返回 null。 */
