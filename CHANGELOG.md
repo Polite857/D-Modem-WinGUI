@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.2 — 2026-12-29
+
+- Fixed the v2.2.1 startup freeze regression: `PeekMessageW` + `WaitMessage` did not synthesize `WM_TIMER` / `WM_PAINT` on an idle queue, so the 250 ms update-check poll timer and window repaints stopped and the button stayed on "Checking for updates..." forever. Restored blocking `GetMessageW` while keeping direct JS dispatch and capture-based move/size (no `DispatchMessageW` Koffi reentrancy); also removed the `WM_APP+1` self-post spin during nested modal dialogs. Both fixes were verified by isolated Win32 timer experiments and installer/panel smoke tests (success, timeout, navigation).
+- Resource and lifecycle fixes: paired `WSACleanup` with `WSAStartup` in speaker monitoring, disposed the update-check child process and temporary result file on window destroy, constructed dev-mode self-launch arguments correctly, and enumerated every `node.exe` on `PATH` in the NoNode launcher instead of only the first one.
+- Version synchronized to 2.2.2 across source, generated user guides, tests, documentation and `dmodem.json`; removed duplicate/stale text and unused Win32 bindings; corrected XP administrator wording.
+- `npm ci` → `npm run typecheck` → `npm test` (56/56) → `npm run build` (all three targets) passed; authoritative hashes are recorded in `docs/v2.2.2/02-代码审查与最终哈希报告.md`.
+
 ## 2.2.1 — 2026-12-28
 
 - SIP 401/407 authentication fix: libre v4.12.0's sip/auth.c aborted the entire multi-challenge response with ENOSYS when any WWW-Authenticate offered an unsupported algorithm (e.g. SHA-512-256), so INVITE only received an ACK and was never retried with Authorization. Patched via cmake/libre-sip-auth-multi-challenge.patch: unsupported algorithms are skipped, the strongest supported algorithm (SHA-256, else MD5) is used per realm, and exactly one Authorization header is sent. REGISTER, INVITE and other requests, plus MD5 fallback, are verified against a local simulated 401 UAS.
