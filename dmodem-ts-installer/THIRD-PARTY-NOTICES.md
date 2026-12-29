@@ -1,14 +1,14 @@
 # D-Modem-WinGUI third-party notices / 第三方组件许可
 
-Version: v2.2.0 (2026-12-25)
+Version: v2.2.2 (2026-12-29)
 
 D-Modem-WinGUI（TypeScript 安装向导、控制面板与启动器）以 **AGPL-3.0-only** 发布，
 完整许可文本见 [`LICENSE`](LICENSE)（与 D-Modem 上游的 `COPYING` 相同）。
 The TypeScript installer/control panel is licensed under **AGPL-3.0-only**; see [`LICENSE`](LICENSE).
 
-捆绑或基于的组件如下。分发 v2.2.0 的三个发行文件（`D-Modem-Setup-x64.exe` / `D-Modem-Setup-x86.exe` / `D-Modem-Setup-NoNode-x64.exe`）时请保留本文件、`LICENSE` 与 `licenses/` 下的许可文本。
+捆绑或基于的组件如下。分发 v2.2.2 的三个发行文件（`D-Modem-Setup-x64.exe` / `D-Modem-Setup-x86.exe` / `D-Modem-Setup-NoNode-x64.exe`）时请保留本文件、`LICENSE` 与 `licenses/` 下的许可文本。
 
-## Runtime components (shipped inside the v2.2.0 distributions: x64, x86 and the x64 NoNode launcher)
+## Runtime components (shipped inside the v2.2.2 distributions: x64, x86 and the x64 NoNode launcher)
 
 | Component | Version | License | Copyright / source |
 |---|---|---|---|
