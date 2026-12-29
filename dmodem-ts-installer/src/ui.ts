@@ -61,6 +61,7 @@ export class NativeWindow {
   private hInstance = 0;
   private className = 'DModemTsNativeWindow_' + process.pid + '_' + (++nativeWindowSeq);
   private wndProcPtr: bigint | null = null;
+  private getLastErrorFunc: any = null;
   private bgBrush = 0;
   private createdBrush = false;
   private running = false;
@@ -78,6 +79,7 @@ export class NativeWindow {
 
   constructor(opts: NativeWindowOptions) {
     this.w = initWin32();
+    this.getLastErrorFunc = this.w.kernel32.func('uint __stdcall GetLastError()');
     this.title = translate(opts.title);
     this.baseWidth = opts.baseWidth;
     this.baseHeight = opts.baseHeight;
@@ -131,7 +133,7 @@ export class NativeWindow {
   }
 
   private lastError(): number {
-    try { return num((this.w.kernel32.func('uint __stdcall GetLastError()')())); } catch { return 0; }
+    try { return num(this.getLastErrorFunc()); } catch { return 0; }
   }
 
   private makeFont(size: number, weight: number): number {
@@ -340,7 +342,11 @@ export class NativeWindow {
     this.modalDepth++;
     try {
       return num(this.w.MessageBoxW(this.hwnd, translate(text), translate(caption), flags));
-    } finally { this.modalDepth--; }
+    } finally {
+      this.modalDepth--;
+      // 外层模态框关闭后再投递一次，避免模态期间 WM_APP+1 反复自投递空转。
+      if (this.deferredDialogs.length && this.hwnd) this.w.PostMessageW(this.hwnd, C.WM_APP + 1, 0, 0);
+    }
   }
 
   confirm(text: string, caption = this.title): boolean {
@@ -396,6 +402,7 @@ export class NativeWindow {
           return 0;
         case C.WM_DESTROY:
           this.running = false;
+          this.deferredDialogs.length = 0;
           try { this.onDestroyed?.(); } catch { /* ignore */ }
           this.w.PostQuitMessage(0);
           return 0;
@@ -520,6 +527,9 @@ export class NativeWindow {
   }
 
   private flushDeferredDialogs(): void {
+    // 模态对话框的嵌套循环里也会收到 WM_APP+1；此时不能再弹框，否则会不断
+    // 重新入队并自投递，把 UI 线程打成 100% CPU 空转。
+    if (this.modalDepth > 0) return;
     const next = this.deferredDialogs.shift();
     if (!next) return;
     try { this.messageBox(next.text, next.caption, next.flags); } catch { /* ignore */ }
@@ -546,16 +556,13 @@ export class NativeWindow {
     try {
       for (;;) {
         const msg: any = {};
-        // v2.2.1: PeekMessageW + direct JS dispatch (no DispatchMessageW FFI
-        // frame). The registered Koffi WndProc is only entered from Win32
-        // itself (e.g. a modal dialog), so callback nesting stays bounded.
-        const r = num(this.w.PeekMessageW(msg, 0, 0, 0, C.PM_REMOVE));
-        if (r === 0) {
-          if (num(msg.message) === C.WM_QUIT) break;
-          this.w.WaitMessage();
-          continue;
-        }
-        if (r === -1) { result = 1; break; }
+        // v2.2.2: 阻塞式 GetMessageW 会按需合成 WM_TIMER / WM_PAINT；
+        // v2.2.1 的 PeekMessageW + WaitMessage 在空闲消息队列上永远等不到合成消息，
+        // 导致 250ms 更新检查轮询定时器（以及面板的 40ms/700ms 定时器）全部停摆，
+        // 界面停在“检查更新…”并失去刷新。仍由 JS 直接分派给 windowProc，
+        // 不经过 DispatchMessageW FFI，保持 v2.2.1 的非重入保证。
+        const r = num(this.w.GetMessageW(msg, 0, 0, 0));
+        if (r <= 0) { if (r === -1) result = 1; break; }
         try {
           // IsDialogMessageW is only for keyboard navigation (Tab/Enter/Esc);
           // passing mouse or SysCommand messages to it can SendMessage them
