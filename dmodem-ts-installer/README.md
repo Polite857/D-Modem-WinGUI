@@ -1,9 +1,10 @@
-# D-Modem-WinGUI installer / control panel (v2.2.0)
+# D-Modem-WinGUI installer / control panel (v2.2.2)
 
-This directory is the TypeScript source of **D-Modem-WinGUI v2.2.0**: the Windows setup wizard,
+This directory is the TypeScript source of **D-Modem-WinGUI v2.2.2**: the Windows setup wizard,
 control panel and launcher for the open-source D-Modem V.92 softmodem.
 
 - Repository overview: [README.md](../README.md) · [English](../README.en.md)
+- v2.2.2 code review and final hashes: [02-代码审查与最终哈希报告.md](../docs/v2.2.2/02-代码审查与最终哈希报告.md)
 - v2.2.0 implementation report: [02-代码实现报告.md](../docs/v2.2.0/02-代码实现报告.md)
 - Licence: AGPL-3.0-only — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 
@@ -30,7 +31,7 @@ npm run build
 
 - 20 `.ts` files / ~7,004 lines in `src` (including the generated `i18n-catalog.ts` and the new
   `winver.ts`, `legacy-probes.ts`, `runtime.ts`).
-- 4 `.mjs` test files / 912 lines / 54 tests.
+- 4 `.mjs` test files / 56 tests.
 - The build validates every payload's byte count and SHA-256 (dmodemd x64/x86, koffi XP rebuild,
   both com2com manifests) and writes `dist/build-info.json`, `build-info-x86.json`,
   `build-info-nonode.json` and `build-info-all.json`.
