@@ -54,6 +54,7 @@ export class SpeakerMonitor {
   private sockType: any = null;
   private whType: any = null;
   private whSize = 0;
+  private wsaStarted = false;
   private sock: number | null = null;
   private recvBuf: Buffer = Buffer.alloc(2048);
   private queue: Buffer[] = [];
@@ -154,6 +155,11 @@ export class SpeakerMonitor {
     this.closeWave();
     this.closeUdp();
     this.queue.length = 0;
+    if (this.wsaStarted && this.ws) {
+      try { this.ws.wsaCleanup(); } catch { /* ignore */ }
+      this.wsaStarted = false;
+    }
+    this.ws = null;
   }
 
   // ---- Winsock（同步收，不依赖 Node 的 libuv 事件循环） ----
@@ -171,6 +177,7 @@ export class SpeakerMonitor {
         this.say('监听初始化失败：WSAStartup 错误 ' + wsaRc + '。', 'error');
         return false;
       }
+      this.wsaStarted = true;
       this.sockType = k.struct(null, {
         sin_family: 'uint16_t', sin_port: 'uint16_t', sin_addr: 'uint32_t', sin_zero: k.array('uint8_t', 8),
       });
@@ -181,6 +188,7 @@ export class SpeakerMonitor {
         ioctlsocket: ws2.func('__stdcall', 'ioctlsocket', 'int', ['uintptr_t', 'uint32_t', 'uint32_t *']),
         closesocket: ws2.func('__stdcall', 'closesocket', 'int', ['uintptr_t']),
         getLastError: ws2.func('__stdcall', 'WSAGetLastError', 'int', []),
+        wsaCleanup: ws2.func('__stdcall', 'WSACleanup', 'int', []),
       };
 
       const winmm = k.load('winmm.dll');
