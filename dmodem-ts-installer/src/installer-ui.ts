@@ -54,6 +54,7 @@ class InstallerApp extends NativeWindow {
     this.onCommand = (id, notification) => this.handleCommand(id, notification);
     this.onTimer = (id) => { if (id === 2) this.pollUpdateCheck(); };
     this.onCloseRequest = () => true;
+    this.onDestroyed = () => this.updater.dispose();
     try { if (existsSync(getPaths(this.defaultDir).config)) { this.cfg = loadConfig(this.defaultDir); this.loadedConfigDir = path.resolve(this.defaultDir); } } catch { this.cfg = defaultConfig(); }
     this.buildUi();
     this.applyConfigToFields();
@@ -256,8 +257,12 @@ class InstallerApp extends NativeWindow {
   }
 
   private applyPageChrome(): void {
+    const xpOs = process.platform === 'win32' && parseWindowsRelease(os.release()).major === 5;
+    const adminHint = xpOs
+      ? t('安装 com2com 虚拟串口驱动时需要以管理员账户运行。', 'Installing the com2com driver requires an administrator account.')
+      : t('安装 com2com 虚拟串口驱动时会通过 UAC 请求管理员权限。', 'Installing the com2com driver requests administrator privileges via UAC.');
     const titles = [
-      ['欢迎安装 D-Modem', '安装前请先确认下面三件事；安装 com2com 虚拟串口驱动时会通过 UAC 请求管理员权限。', ''],
+      ['欢迎安装 D-Modem', '安装前请先确认下面三件事；' + adminHint, ''],
       ['选择安装位置', '选择 D-Modem 的主程序、配置、日志和控制面板要放到的文件夹。', '第 1 步，共 4 步'],
       ['配置 SIP 账号', '带 * 的项为必填；SIP 代理可选。安装器会把这些值写入共享的 config.env。', '第 2 步，共 4 步'],
       ['常用运行设置', '按需要调整；使用默认值也可以。安装后可在控制面板里继续修改。', '第 3 步，共 4 步'],
@@ -280,7 +285,10 @@ class InstallerApp extends NativeWindow {
       this.setControlText(I.step, titles[idx][2]);
     }
     const done = this.page === 6;
-    this.setControlText(I.footerNote, done ? '以后可双击桌面的 D-Modem 图标进入控制面板' : '安装 com2com 驱动时通过 UAC 请求管理员权限 · 不设置开机自启');
+    const footerNote = done ? '以后可双击桌面的 D-Modem 图标进入控制面板'
+      : (xpOs ? t('安装 com2com 驱动时需要以管理员账户运行 · 不设置开机自启', 'Installing the com2com driver requires an administrator account · no startup entry')
+        : t('安装 com2com 驱动时通过 UAC 请求管理员权限 · 不设置开机自启', 'Installing the com2com driver requests administrator privileges via UAC · no startup entry'));
+    this.setControlText(I.footerNote, footerNote);
     this.setVisible(I.doneSecondary, done);
     if (done) {
       this.setVisible(I.back, false);
