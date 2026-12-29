@@ -1,5 +1,5 @@
 /*
- * D-Modem-WinGUI v2.2.0 — D-Modem-Setup-NoNode-x64.exe
+ * D-Modem-WinGUI v2.2.2 — D-Modem-Setup-NoNode-x64.exe
  *
  * A small native x64 launcher for users who already have Node.js.  It embeds
  * the JavaScript bundle (out/main.cjs) and every runtime asset (dmodemd.exe,
@@ -174,11 +174,14 @@ std::wstring trim(const std::wstring &s)
 	return s.substr(a, b - a);
 }
 
-std::wstring findNodeInPath()
+/* Return every node.exe found on PATH (not just the first one): a stale entry
+   earlier on PATH must not hide a supported Node.js installed later on PATH. */
+std::vector<std::wstring> findNodeInPath()
 {
+	std::vector<std::wstring> found;
 	wchar_t buf[32768];
 	DWORD n = GetEnvironmentVariableW(L"PATH", buf, 32768);
-	if (n == 0 || n >= 32768) return L"";
+	if (n == 0 || n >= 32768) return found;
 	std::wstring path = buf;
 	size_t start = 0;
 	while (start <= path.size()) {
@@ -186,12 +189,12 @@ std::wstring findNodeInPath()
 		std::wstring dir = trim(path.substr(start, semi == std::wstring::npos ? std::wstring::npos : semi - start));
 		if (!dir.empty()) {
 			std::wstring candidate = dir + L"\\node.exe";
-			if (fileExists(candidate)) return candidate;
+			if (fileExists(candidate)) found.push_back(candidate);
 		}
 		if (semi == std::wstring::npos) break;
 		start = semi + 1;
 	}
-	return L"";
+	return found;
 }
 
 struct NodeChoice
@@ -213,8 +216,7 @@ NodeChoice findNode()
 		std::wstring p = trim(buf);
 		if (!p.empty()) candidates.push_back(p);
 	}
-	std::wstring p = findNodeInPath();
-	if (!p.empty()) candidates.push_back(p);
+	for (const std::wstring &p : findNodeInPath()) candidates.push_back(p);
 	const wchar_t *envNames[] = { L"ProgramFiles", L"ProgramFiles(x86)" };
 	for (const wchar_t *name : envNames) {
 		n = GetEnvironmentVariableW(name, buf, 32768);
