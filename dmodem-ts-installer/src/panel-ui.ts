@@ -69,7 +69,6 @@ class PanelApp extends NativeWindow {
         } else if (this.bootProbeStage === 1) {
           this.bootProbeStage = 2;
           this.refreshCom2Com();
-          this.setTimer(3, 350);
         } else {
           this.bootProbeStage = 3;
           this.w.KillTimer(this.hwnd, 3);
@@ -83,7 +82,10 @@ class PanelApp extends NativeWindow {
     this.loadInitialConfig();
     // 扬声器监听：默认打开。端口按安装目录推导，dmodemd 由启动器传入同一个端口。
     this.monitor = new SpeakerMonitor(monitorPortFor(this.installDir, this.cfg), (text, level) => this.onMonitorState(text, level));
-    this.onDestroyed = () => { try { this.monitor?.dispose(); } catch { /* ignore */ } };
+    this.onDestroyed = () => {
+      try { this.monitor?.dispose(); } catch { /* ignore */ }
+      this.updater.dispose();
+    };
     this.refreshState();
     this.refreshLog(true);
     this.refreshRate();
@@ -183,7 +185,6 @@ class PanelApp extends NativeWindow {
     this.addButton(J.engineRefresh, '检测外部 JS 引擎', 860, 1041, 132, 24, { font: this.fontTiny, });
   }
 
-  /** 读取 com2com 驱动 / 虚拟串口 / 调制解调器的当前状态（只读探测，不需要管理员权限）。 */
   /** 显示当前内置 JS 引擎（Node Legacy 保底引擎）与本机检测到的外部 Node.js / Bun（只读展示，不会替换本进程）。 */
   private refreshEngineInfo(force = false): void {
     try {
@@ -201,6 +202,7 @@ class PanelApp extends NativeWindow {
     }
   }
 
+  /** 读取 com2com 驱动 / 虚拟串口 / 调制解调器的当前状态（只读探测，不需要管理员权限）。 */
   private refreshCom2Com(): void {
     try {
       const env = probeCom2Com();
