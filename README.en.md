@@ -4,8 +4,8 @@
 
 **A Windows installer and control panel for D-Modem, the open-source V.92 software modem.** No compiler, no command line: install it, enter a SIP account and click “One-Click Start D-Modem”.
 
-> Latest release: **v2.2.2** (2026-12-29) · Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release and installers](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.2) · [60008 download page](https://sip.newageos.top:60008/soft.html)
-> [中文 README](README.md) · [Release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.en.md) · [中文发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.zh-CN.md) · [Build from source](docs/BUILDING.md)
+> Latest release: **v2.2.3** (2026-12-30) · Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release and installers](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) · [60008 download page](https://sip.newageos.top:60008/soft.html)
+> [中文 README](README.md) · [Release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.en.md) · [中文发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.zh-CN.md) · [Build from source](docs/BUILDING.md)
 
 ## What is this?
 
@@ -50,11 +50,11 @@ Pick **one** distribution for your system (do not mix 32/64-bit) and verify its 
 
 | File | Bytes | SHA-256 | Requirements |
 |---|---:|---|---|
-| `D-Modem-Setup-x64.exe` | 102,085,632 | `e6c26cc385cebb0ed6baba0dbb8dbbb64cbb5b905af82297e0953d0be1dab17b` | Windows Vista SP2+ x64 (bundled Node Legacy v24.24.0) |
-| `D-Modem-Setup-x86.exe` | 101,997,056 | `00de4f68ca1500ee7d5843be43344b307721a7ba650cc6057db763735108784f` | Windows XP SP2+ x86 (bundled Node Legacy v24.24.0 and 32-bit payloads) |
-| `D-Modem-Setup-NoNode-x64.exe` | 7,794,176 | `b6c9e6d8c6d01fa1775811dbeab111bdcca1cd016bcbd58900c3120ddba60a0d` | Windows Vista SP2+ x64, requires an installed Node.js ≥ 20.12 |
+| `D-Modem-Setup-x64.exe` | 102,091,264 | `582e1bd0cb9bc348cac619583f3b1f266a5dc197146da7c2f39c69bc80cc3fcf` | Windows Vista SP2+ x64 (bundled Node Legacy v24.24.0) |
+| `D-Modem-Setup-x86.exe` | 102,002,688 | `54cfbb8f052a1d0d3c041397aad6da47a7b1c0bc6ff8166ba4d07b7cbd07ec13` | Windows XP SP2+ x86 (bundled Node Legacy v24.24.0 and 32-bit payloads) |
+| `D-Modem-Setup-NoNode-x64.exe` | 7,799,808 | `2dd11ac55f1876083f4eb69391165138058837873df98db1bd2c46eacaed5ce7` | Windows Vista SP2+ x64, requires an installed Node.js ≥ 20.12 |
 
-Download from [GitHub Release v2.2.2](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.2) or the [60008 download page](https://sip.newageos.top:60008/soft.html).
+Download from [GitHub Release v2.2.3](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) or the [60008 download page](https://sip.newageos.top:60008/soft.html).
 
 1. Run the setup wizard (top-right button switches 中文 / English; the default follows the system language). Enter your SIP username, password, registrar host and port.
 2. The default DTE mode is com2com: the installer requests administrator elevation, installs the com0com driver and binds the standard 56000 bps modem. You can choose local TCP or an existing COM port instead.
@@ -77,11 +77,11 @@ Both `使用说明.txt` and `使用说明-English.txt` are installed with full i
 - A working SIP account; use a dedicated extension for `SIP_LOGIN`, not your main account. Download and update checks need internet access.
 - Administrator rights (UAC) for the default com2com mode. TCP / existing COM modes do not need the driver.
 
-## What is new in v2.2.2
+## What is new in v2.2.3
 
-- Fixed the startup freeze and stuck “Checking for updates…” button introduced in v2.2.1: the message loop uses blocking `GetMessageW` again with direct JS dispatch and capture-based drag (0 Koffi callback reentrancy), and the `WM_APP+1` self-post spin during nested modal dialogs is removed.
-- Fixed resource leaks and code-quality issues: paired `WSACleanup` for speaker monitoring, cleanup of the update-check child process and temporary result file on window destroy, full PATH `node.exe` candidate enumeration in the NoNode launcher, and more.
-- Retains all v2.2.1 / v2.2.0 features: SIP 401/407 multi-algorithm authentication, XP SP2+ x86, Vista SP2+ x64, NoNode x64 variant, automatic language switching, com0com reuse, early-media DTMF, three network-path switches, T.38 fax and update check. See [v2.2.2 release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.en.md) and [CHANGELOG.md](CHANGELOG.md).
+- Fixed the “installer buttons do not respond” bug left over from v2.2.1 and still present in v2.2.2: v2.2.1 replaced `DispatchMessageW` with a direct call to this window's `windowProc` for every message, so queued messages for child controls (buttons, edits) reached `DefWindowProcW` instead of the control window procedure and a real mouse click never produced `BN_CLICKED` (the v2.2.2 smoke test sent `BM_CLICK` directly with `SendMessage`, bypassing the message loop, so it passed falsely). Main-window messages are still dispatched directly (capture-based drag, no reentrancy); messages for any other hwnd go back to `DispatchMessageW`. Verified with real mouse clicks, keyboard input and Tab focus.
+- Other fixes: delete the tutorial temp BMP right after loading it, decode only the bytes read by `readSync` in the log tail, language signal `0` is no longer English, the summary says Direct when the system-proxy switch is off, dev-mode `--modem-worker` self-launch arguments, verify the koffi cache by content hash, and handle the just-created empty worker lock window.
+- Retains all v2.2.2 / v2.2.1 / v2.2.0 features: SIP 401/407 multi-algorithm authentication, XP SP2+ x86, Vista SP2+ x64, NoNode x64 variant, automatic language switching, com0com reuse, early-media DTMF, three network-path switches, T.38 fax and update check. See [v2.2.3 release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.en.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## What is in this repository?
 

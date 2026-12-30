@@ -45,7 +45,7 @@ export function langFromLcid(raw: unknown): UiLang | null {
     const hex = parseInt(s.replace(/^0x/i, ''), 16);
     const dec = /^[0-9]+$/.test(s) ? parseInt(s, 10) : NaN;
     if ((hex & 0x3ff) === 4 || (Number.isFinite(dec) && (dec & 0x3ff) === 4)) return 'zh';
-    return (hex > 0 || Number.isFinite(dec)) ? 'en' : null;
+    return (hex > 0 || (Number.isFinite(dec) && dec > 0)) ? 'en' : null;
   }
   return langFromLocale(s);
 }

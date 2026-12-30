@@ -24,11 +24,11 @@ test('产品名称统一：旧称呼显示为 D-Modem-WinGUI，中文模式也�
 test('英文精确翻译和动态文本片段替换', () => {
   i18n.setUiLang('en');
   assert.equal(i18n.translate('D-Modem 控制面板'), 'D-Modem Control Panel');
-  assert.equal(i18n.translate('D-Modem 控制面板 v2.2.2'), 'D-Modem Control Panel v2.2.2');
+  assert.equal(i18n.translate('D-Modem 控制面板 v2.2.3'), 'D-Modem Control Panel v2.2.3');
   assert.equal(i18n.translate('状态：'), 'Status: ');
   assert.equal(i18n.translate('状态：运行中'), 'Status: Running');
   assert.equal(i18n.translate('D-Modem 已启动并正在运行。'), 'D-Modem has started and is running.');
-  assert.equal(i18n.translate('D-Modem 安装向导 v2.2.2'), 'D-Modem-WinGUI v2.2.2');
+  assert.equal(i18n.translate('D-Modem 安装向导 v2.2.3'), 'D-Modem-WinGUI v2.2.3');
   assert.equal(i18n.translate('D-Modem 控制面板（D-Modem 控制面板）'), 'D-Modem Control Panel (D-Modem Control Panel)');
   assert.ok(i18n.translate('C:\\Users\\X\\Desktop 可写入，将创建 D-Modem.lnk。').includes('Desktop is writable; D-Modem.lnk will be created.'));
 });

@@ -4,8 +4,8 @@
 
 **给开源的 V.92 软件调制解调器 D-Modem 装上 Windows 安装向导和控制面板。** 不用自己编译、不用敲命令行，装好、填上 SIP 账号、点“一键启动”就能用。
 
-> 最新版：**v2.2.2**（2026-12-29）· 支持 Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release 与安装包](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.2) · [60008 下载页](https://sip.newageos.top:60008/soft.html)
-> [English README](README.en.md) · [发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.zh-CN.md) · [English release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.en.md) · [从源码构建](docs/BUILDING.md)
+> 最新版：**v2.2.3**（2026-12-30）· 支持 Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release 与安装包](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) · [60008 下载页](https://sip.newageos.top:60008/soft.html)
+> [English README](README.en.md) · [发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.zh-CN.md) · [English release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.en.md) · [从源码构建](docs/BUILDING.md)
 
 ## 这是什么？
 
@@ -50,11 +50,11 @@ D-Modem-WinGUI 安装向导 + 控制面板  ──启动──▶  dmodemd.exe
 
 | 文件 | 大小（字节） | SHA-256 | 适用系统 |
 |---|---:|---|---|
-| `D-Modem-Setup-x64.exe` | 102,085,632 | `e6c26cc385cebb0ed6baba0dbb8dbbb64cbb5b905af82297e0953d0be1dab17b` | Windows Vista SP2+ x64（内置 Node Legacy v24.24.0） |
-| `D-Modem-Setup-x86.exe` | 101,997,056 | `00de4f68ca1500ee7d5843be43344b307721a7ba650cc6057db763735108784f` | Windows XP SP2+ x86（内置 Node Legacy v24.24.0 与 32 位负载） |
-| `D-Modem-Setup-NoNode-x64.exe` | 7,794,176 | `b6c9e6d8c6d01fa1775811dbeab111bdcca1cd016bcbd58900c3120ddba60a0d` | Windows Vista SP2+ x64，需本机已有 Node.js ≥ 20.12 |
+| `D-Modem-Setup-x64.exe` | 102,091,264 | `582e1bd0cb9bc348cac619583f3b1f266a5dc197146da7c2f39c69bc80cc3fcf` | Windows Vista SP2+ x64（内置 Node Legacy v24.24.0） |
+| `D-Modem-Setup-x86.exe` | 102,002,688 | `54cfbb8f052a1d0d3c041397aad6da47a7b1c0bc6ff8166ba4d07b7cbd07ec13` | Windows XP SP2+ x86（内置 Node Legacy v24.24.0 与 32 位负载） |
+| `D-Modem-Setup-NoNode-x64.exe` | 7,799,808 | `2dd11ac55f1876083f4eb69391165138058837873df98db1bd2c46eacaed5ce7` | Windows Vista SP2+ x64，需本机已有 Node.js ≥ 20.12 |
 
-下载地址：[GitHub Release v2.2.2](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.2) 或 [60008 下载页](https://sip.newageos.top:60008/soft.html)。
+下载地址：[GitHub Release v2.2.3](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) 或 [60008 下载页](https://sip.newageos.top:60008/soft.html)。
 
 1. 双击运行安装向导，右上角可切换中文 / English（默认按系统语言自动选择）。填入 SIP 用户名、密码、注册服务器和端口。
 2. 默认 DTE 模式是 **com2com 虚拟串口**：安装时会请求管理员权限，安装 com0com 驱动并自动绑定“标准 56000 bps 调制解调器”。不想要驱动也可以在向导里改选“本机 TCP”或已有 COM 口。
@@ -77,11 +77,11 @@ D-Modem-WinGUI 安装向导 + 控制面板  ──启动──▶  dmodemd.exe
 - 一个能用的 SIP 账号（不要在 `SIP_LOGIN` 里用主账号，建议单独的 SIP 分机）；下载与更新检查需要联网。
 - 默认 com2com 模式需要管理员权限（UAC）；不想装驱动可用 TCP / 现有 COM 口。
 
-## v2.2.2 更新亮点
+## v2.2.3 更新亮点
 
-- 修复 v2.2.1 引入的启动后“检查更新…”永久卡死 / 界面停止刷新：消息循环改回阻塞式 `GetMessageW`，保留 JS 直接分派与 0 层回调重入的捕获式拖动，并消除模态期间的 `WM_APP+1` 自投递空转。
-- 修复资源泄漏与代码质量问题：扬声器监听 `WSAStartup`/`WSACleanup` 配对、窗口销毁时清理更新检查子进程与临时结果文件、NoNode 启动器遍历 PATH 全部 `node.exe` 候选等。
-- 保留 v2.2.1 的 SIP 401/407 多算法鉴权修复与 v2.2.0 的 XP/Vista 兼容、NoNode 变体、自动语言切换等全部功能。详见 [v2.2.2 发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.2.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- 修复 v2.2.1 起残留、v2.2.2 仍存在的“安装程序按钮点不动”：v2.2.1 把 `DispatchMessageW` 换成对全部消息直接调用本程序的 `windowProc`，按钮、编辑框等子控件的队列消息落入 `DefWindowProcW` 而不是控件自己的窗口过程，真实鼠标点击永远不产生 `BN_CLICKED`（v2.2.2 的烟测用 `BM_CLICK` 直接发消息，绕过了消息循环而假通过）。现在主窗口消息仍直接分派（保留捕获式拖动与非重入），其它 hwnd 的消息交回 `DispatchMessageW`。已用真实鼠标点击验证页面可切换、键盘输入与 Tab 焦点正常。
+- 其它修复：教程临时 BMP 加载后立即删除、日志尾部按 `readSync` 实际字节数解码、语言信号 `0` 不再误判英文、关闭系统代理开关时摘要显示“直连”、开发态 `--modem-worker` 自启动参数、koffi 缓存按内容哈希校验、worker 空锁窗口处理。
+- 保留 v2.2.2 / v2.2.1 / v2.2.0 全部功能。详见 [v2.2.3 发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 这个仓库里有什么？
 

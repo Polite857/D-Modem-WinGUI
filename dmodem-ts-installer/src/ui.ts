@@ -572,7 +572,18 @@ export class NativeWindow {
               num(this.w.IsDialogMessageW(this.hwnd, msg)) !== 0) continue;
         } catch { /* 继续普通分派 */ }
         this.w.TranslateMessage(msg);
-        this.windowProc(num(msg.hwnd), num(msg.message), num(msg.wParam), num(msg.lParam), false);
+        // v2.2.3: v2.2.1 为了规避 Koffi 回调重入，把 DispatchMessageW 换成了对所有消息
+        // 直接调用本类 windowProc。但 windowProc 只认识主窗口的消息，子控件（BUTTON /
+        // EDIT / COMBOBOX / STATIC 等）的队列消息会被送到 DefWindowProcW，而不是该控件
+        // 自己的窗口过程，于是真实鼠标点击永远不会产生 BN_CLICKED（v2.2.2 的烟测用
+        // BM_CLICK 直接 SendMessage 给控件，绕过了消息循环，因此假通过）。
+        // 现在只对主窗口保留直接分派（fromNative=false，维持非重入保证）；子控件消息
+        // 必须交给 DispatchMessageW，让系统控件自己的窗口过程处理输入。
+        if (num(msg.hwnd) === this.hwnd) {
+          this.windowProc(num(msg.hwnd), num(msg.message), num(msg.wParam), num(msg.lParam), false);
+        } else {
+          this.w.DispatchMessageW(msg);
+        }
         if (!this.running) break;
       }
     } finally {

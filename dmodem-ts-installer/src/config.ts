@@ -352,7 +352,7 @@ export function redactLog(text: string, c?: Pick<DModemConfig, 'password'> | nul
 /** 对用户可见的安全配置摘要：不含用户名、密码或 SIP_LOGIN。 */
 export function publicSummary(c: DModemConfig): string {
   const reg = c.serverHost.trim() + ':' + c.serverPort;
-  const proxy = c.proxyHost.trim() ? ' · 代理 ' + c.proxyHost.trim() + ':' + (c.proxyPort ?? 5060) : ' · 直连';
+  const proxy = c.netUseSystemProxy && c.proxyHost.trim() ? ' · 代理 ' + c.proxyHost.trim() + ':' + (c.proxyPort ?? 5060) : ' · 直连';
   const dteText = c.dteMode === 'com2com'
     ? ('com2com ' + (c.dteAddress.trim() || '自动分配') + (c.com2comPeerPort ? ' ⇄ ' + c.com2comPeerPort : ''))
     : c.dteAddress.trim();

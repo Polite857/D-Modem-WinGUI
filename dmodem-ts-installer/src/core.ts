@@ -23,7 +23,7 @@ import { probeNet, planNetwork } from './netpath';
 import { APP_VERSION, APP_VERSION_LABEL } from './version';
 import { UPDATE_INFO_URL } from './update';
 import { t } from './i18n';
-import { appExecutablePath } from './runtime';
+import { appExecutablePath, appSelfLaunchArgs } from './runtime';
 import { parseWindowsRelease, windowsReleaseSupported, windowsReleaseName, windowsXpServicePackSupported } from './winver';
 export { windowsReleaseSupported, windowsReleaseName, windowsNeedsLegacyProbes, windowsXpServicePackSupported } from './winver';
 
@@ -145,7 +145,10 @@ export function extractKoffiForCurrentProcess(): string {
   mkdirSync(dir, { recursive: true });
   const dest = path.join(dir, 'koffi-' + hash + '.node');
   try {
-    if (existsSync(dest) && statSync(dest).size === bytes.length) return dest;
+    if (existsSync(dest) && statSync(dest).size === bytes.length) {
+      // 只比大小会被“同长度损坏/被替换”骗过：再核对内容哈希。
+      if (sha256Hex(readFileSync(dest)).slice(0, 12) === hash) return dest;
+    }
   } catch { /* 重新释放 */ }
   const tmp = dest + '.' + process.pid + '.' + randomBytes(3).toString('hex') + '.tmp';
   try {
@@ -515,8 +518,10 @@ export function safeReadLogTail(filePath: string, maxBytes = 64 * 1024, cfg?: Pi
     const pos = size - len;
     const fd = openSync(filePath, 'r');
     const buf = Buffer.alloc(len);
-    try { readSync(fd, buf, 0, len, pos); } finally { closeSync(fd); }
-    let text = buf.toString('utf8');
+    let got = 0;
+    try { got = readSync(fd, buf, 0, len, pos); } finally { closeSync(fd); }
+    if (got <= 0) return '';
+    let text = buf.subarray(0, got).toString('utf8');
     if (pos > 0) {
       const nl = text.indexOf('\n');
       if (nl >= 0) text = text.slice(nl + 1);
@@ -616,12 +621,21 @@ function acquireWorkerLock(lockPath: string, dir: string): boolean {
     try {
       const fd = openSync(lockPath, 'wx');
       try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+      // v2.2.3: openSync('wx') 到 writeSync(pid) 之间有一段“空锁”窗口。写完后回读确认
+      // 锁仍属于自己；没确认到就当作本次抢锁失败（不要继续去启动 dmodemd）。
+      let owner = 0;
+      try { owner = Number(readFileSync(lockPath, 'utf8').trim()); } catch { /* ignore */ }
+      if (owner !== process.pid) { if (attempt < 2) { sleepSync(80); continue; } return false; }
       process.once('exit', () => releaseWorkerLock(lockPath));
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return true; // 锁文件不可用时不要彻底挡住启动
       let holder = 0;
       try { holder = Number(readFileSync(lockPath, 'utf8').trim()); } catch { /* ignore */ }
+      if (!(holder > 0)) {
+        // 另一个 worker 可能刚创建锁还没写完 pid：别立刻把“正在获取”的空锁当残留删掉。
+        if (attempt < 2) { sleepSync(80); continue; }
+      }
       if (holder > 0 && holder !== process.pid && processAlive(holder)) {
         const st = readRuntimeState(dir);
         const finished = !!st && st.workerPid === holder && (st.status === 'stopped' || st.status === 'error');
@@ -835,7 +849,12 @@ export function startModem(installDir: string, appExePath = appExecutablePath())
   if (!existsSync(getPaths(dir).dmodemd)) return { ok: false, message: '找不到 dmodemd.exe，请重新安装。' };
   try {
     rmSync(getPaths(dir).stopRequest, { force: true });
-    const child = spawn(appExePath, ['--modem-worker', dir], { cwd: dir, env: process.env, detached: true, stdio: 'ignore', windowsHide: true });
+    // 开发态 node out/main.cjs：process.execPath 是 node.exe，必须显式带上 main.cjs，
+    // 否则 node 会把 --modem-worker 当成自己的选项（与 update.ts 的 appSelfLaunchArgs 同理）。
+    const launch = appExePath === appExecutablePath()
+      ? appSelfLaunchArgs(['--modem-worker', dir])
+      : { exe: appExePath, args: ['--modem-worker', dir] };
+    const child = spawn(launch.exe, launch.args, { cwd: dir, env: process.env, detached: true, stdio: 'ignore', windowsHide: true });
     child.on('error', (err) => {
       // 监督进程根本没能创建时，把原因写进 state.json，界面会显示“启动失败”而不是永远等待。
       try {
@@ -1109,6 +1128,19 @@ export function buildReadme(c: DModemConfig): string {
     '• 早期媒体拨号串 07623453409-703 的 INVITE 被叫号码是 07623453409，3 个 DTMF 数字 7、0、3 依次发送，',
     '  不会再拼成 07623453409703。',
     '',
+    'v2.2.3 更新（修复按钮点不动：子控件消息必须交给控件自己的窗口过程）',
+    '------------------------------------------------------------------',
+    '• 修复 v2.2.1 起残留、v2.2.2 仍存在的“安装程序按钮点不动”：v2.2.1 为了让 Koffi 回调不重入，',
+    '  把 DispatchMessageW 换成了对全部消息直接调用本程序的 windowProc。子控件（按钮、编辑框、',
+    '  组合框等）的队列消息因此走进了 DefWindowProcW，而不是控件自己的窗口过程——真实鼠标点击',
+    '  永远不会产生 BN_CLICKED，页面切不了、按钮也没反应（v2.2.2 的烟测用 BM_CLICK 直接向控件',
+    '  SendMessage，绕过了消息循环，所以假通过）。现在主窗口消息仍走直接分派（保留捕获式拖动与',
+    '  非重入），其它 hwnd 的消息交回 DispatchMessageW，由系统控件窗口过程处理。修复后已用真实',
+    '  鼠标点击验证“开始安装 >”“上一步”“检查更新”可切换页面、进入“检查更新…”并恢复；键盘输入与 Tab 焦点也恢复。',
+    '• 其它修复：教程临时 BMP 加载后立即删除；日志尾部按 readSync 实际读到的字节数解码；语言信号 “0”',
+    '  不再被误判为英文；关闭系统代理开关时摘要显示“直连”；开发态 --modem-worker 自启动参数修正；',
+    '  koffi 运行组件缓存改按内容哈希校验；worker 锁不再把“刚创建、尚未写入 pid”的空锁当成残留锁删掉。',
+    '',
     'v2.2.2 更新（WinGUI 启动卡死修复与代码质量加固）',
     '----------------------------------------------',
     '• 修复 v2.2.1 回归：消息循环用 WaitMessage 阻塞时不会按需合成 WM_TIMER / WM_PAINT，导致启动后自动更新检查停在“检查更新…”且界面停止刷新。',
@@ -1275,6 +1307,22 @@ export function buildReadmeEn(c: DModemConfig): string {
     'System requirements: x64 builds need Windows Vista SP2 or later x64; the x86 build needs Windows XP SP2 or',
     'later x86 (also later 32-bit Windows). The probes fall back to PowerShell 2.0 compatible WMI / registry',
     'implementations on XP, Vista and 7. The x86 build refuses to run on 64-bit Windows under WOW64.',
+    '',
+    'v2.2.3 changes (real mouse clicks on controls work again)',
+    '----------------------------------------------------------',
+    '• Fixed the v2.2.1/v2.2.2 "buttons do not respond" bug. Since v2.2.1 every message was passed to',
+    '  this window\'s own windowProc instead of DispatchMessageW, so queued messages for child controls',
+    '  (buttons, edits, combo boxes) reached DefWindowProcW rather than the control window procedure:',
+    '  a real mouse click never produced BN_CLICKED and no page could change. The v2.2.2 smoke test sent',
+    '  BM_CLICK directly to the control with SendMessage, bypassing the message loop, so it passed falsely.',
+    '  Main-window messages are still dispatched directly (capture-based drag, no Koffi reentrancy);',
+    '  messages for any other hwnd go back to DispatchMessageW. Verified with real mouse clicks:',
+    '  "Start install >", "Back" and "Check for updates" switch pages, enter and leave "Checking..."',
+    '  as expected; keyboard input and Tab focus work again.',
+    '• Other fixes: delete the tutorial temp BMP right after LoadImageW; decode only the bytes read by',
+    '  readSync in the log tail; language signal "0" is no longer treated as English; the summary says',
+    '  Direct when the system-proxy switch is off; dev-mode --modem-worker self-launch args; verify the',
+    '  koffi runtime cache by content hash; do not treat a just-created empty worker lock as stale.',
     '',
     'v2.2.2 changes (WinGUI startup freeze fix and code-quality hardening)',
     '--------------------------------------------------------------------',

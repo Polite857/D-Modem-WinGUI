@@ -27,6 +27,7 @@ export interface Win32Api {
   UpdateWindow: (hwnd: number) => number;
   GetMessageW: (msg: any, hwnd: number, min: number, max: number) => number;
   TranslateMessage: (msg: any) => number;
+  DispatchMessageW: (msg: any) => number;
   PostQuitMessage: (code: number) => void;
   SendMessageW: (hwnd: number, msg: number, wParam: number | bigint, lParam: number | bigint) => number;
   SendMessageStrW: (hwnd: number, msg: number, wParam: number, text: string) => number;
@@ -114,6 +115,7 @@ export function initWin32(): Win32Api {
     UpdateWindow: user32.func('int __stdcall UpdateWindow(uintptr_t hwnd)'),
     GetMessageW: user32.func('int __stdcall GetMessageW(_Out_ MSG *msg, uintptr_t hwnd, uint min, uint max)'),
     TranslateMessage: user32.func('int __stdcall TranslateMessage(MSG *msg)'),
+    DispatchMessageW: user32.func('intptr_t __stdcall DispatchMessageW(const MSG *msg)'),
     PostQuitMessage: user32.func('void __stdcall PostQuitMessage(int code)'),
     SendMessageW: user32.func('intptr_t __stdcall SendMessageW(uintptr_t hwnd, uint msg, uintptr_t wParam, intptr_t lParam)'),
     SendMessageStrW: user32.func('intptr_t __stdcall SendMessageW(uintptr_t hwnd, uint msg, uintptr_t wParam, const wchar_t *text)'),

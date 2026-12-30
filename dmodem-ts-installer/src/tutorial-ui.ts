@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -56,17 +56,23 @@ export class TutorialWindow extends NativeWindow {
       const bytes = tutorialAsset(asset);
       const file = path.join(os.tmpdir(), 'D-Modem-tutorial-' + createHash('sha256').update(bytes).digest('hex').slice(0, 12) + '-' + asset);
       writeFileSync(file, bytes);
-      const LoadImageW = this.w.user32.func('uintptr_t __stdcall LoadImageW(uintptr_t hInst, const wchar_t *name, uint type, int cx, int cy, uint fuLoad)');
-      // 控件的像素大小由 addControl 按 this.scale 放大/缩小，位图也按同一比例加载，避免被裁切或留白。
-      const cw = Math.max(1, Math.round(w * this.scale));
-      const ch = Math.max(1, Math.round(h * this.scale));
-      const hbmp = num(LoadImageW(0, file, 0 /* IMAGE_BITMAP */, cw, ch, 0x0010 /* LR_LOADFROMFILE */));
-      if (!hbmp) { tutorialDebug('LoadImageW returned 0 for ' + file + ' err=' + (num(this.w.kernel32.func('uint32_t __stdcall GetLastError()')()) << 0)); return; }
-      const hwnd = this.addControl('STATIC', id, '', x, y, w, h, 0x000E /* SS_BITMAP */, 0);
-      const old = num(this.w.SendMessageW(hwnd, 0x0172 /* STM_SETIMAGE */, 0, hbmp));
-      if (old) { try { this.w.DeleteObject(old); } catch { /* ignore */ } }
-      this.bitmaps.push(hbmp);
-      tutorialDebug('bitmap loaded ' + file + ' hbmp=' + hbmp + ' hwnd=' + hwnd);
+      try {
+        const LoadImageW = this.w.user32.func('uintptr_t __stdcall LoadImageW(uintptr_t hInst, const wchar_t *name, uint type, int cx, int cy, uint fuLoad)');
+        // 控件的像素大小由 addControl 按 this.scale 放大/缩小，位图也按同一比例加载，避免被裁切或留白。
+        const cw = Math.max(1, Math.round(w * this.scale));
+        const ch = Math.max(1, Math.round(h * this.scale));
+        const hbmp = num(LoadImageW(0, file, 0 /* IMAGE_BITMAP */, cw, ch, 0x0010 /* LR_LOADFROMFILE */));
+        if (!hbmp) { tutorialDebug('LoadImageW returned 0 for ' + file + ' err=' + (num(this.w.kernel32.func('uint32_t __stdcall GetLastError()')()) << 0)); return; }
+        const hwnd = this.addControl('STATIC', id, '', x, y, w, h, 0x000E /* SS_BITMAP */, 0);
+        const old = num(this.w.SendMessageW(hwnd, 0x0172 /* STM_SETIMAGE */, 0, hbmp));
+        if (old) { try { this.w.DeleteObject(old); } catch { /* ignore */ } }
+        this.bitmaps.push(hbmp);
+        tutorialDebug('bitmap loaded ' + file + ' hbmp=' + hbmp + ' hwnd=' + hwnd);
+      } finally {
+        // v2.2.3: LoadImageW(LR_LOADFROMFILE) 返回的 HBITMAP 已经复制了像素数据，临时 BMP 文件
+        // 在加载后就不再需要。立即删除，避免每次打开教程都在 %TEMP% 留下 2 个文件（旧 L8）。
+        try { rmSync(file, { force: true }); } catch { /* ignore */ }
+      }
     } catch (err) { tutorialDebug('addBitmap exception: ' + (err instanceof Error ? err.message : String(err))); /* 图片只是帮助理解；没有图也保留 6 步文字 */ }
   }
 
