@@ -3538,6 +3538,10 @@ bool init()
 			monitor_fd = dmd::socket_cloexec(AF_INET, SOCK_DGRAM,
 							 0);
 			if (monitor_fd >= 0) {
+				/* (the audio thread's sendto of a frame must
+				   never wait for the panel: a full socket
+				   buffer is a frame the modem can't miss) */
+				dmd::set_nonblocking(monitor_fd);
 				memset(&monitor_addr, 0,
 				       sizeof(monitor_addr));
 				monitor_addr.sin_family = AF_INET;

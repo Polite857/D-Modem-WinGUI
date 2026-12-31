@@ -1,5 +1,5 @@
 /*
- * D-Modem-WinGUI v2.2.3 — D-Modem-Setup-NoNode-x64.exe
+ * D-Modem-WinGUI v2.2.4 — D-Modem-Setup-NoNode-x64.exe
  *
  * A small native x64 launcher for users who already have Node.js.  It embeds
  * the JavaScript bundle (out/main.cjs) and every runtime asset (dmodemd.exe,

@@ -28,8 +28,8 @@ import { parseWindowsRelease, windowsReleaseSupported, windowsReleaseName, windo
 export { windowsReleaseSupported, windowsReleaseName, windowsNeedsLegacyProbes, windowsXpServicePackSupported } from './winver';
 
 export { APP_VERSION, APP_VERSION_LABEL };
-export const EXPECTED_DMODEM_SHA256_X64 = '54e58599f463a31c01c9c4973234fcdd3286207dc22b5613416d8b350540ae14';
-export const EXPECTED_DMODEM_SHA256_X86 = 'e65083dd5671929ca4112c734f261594c001cc8ef81151ded5b69756e2e8df9a';
+export const EXPECTED_DMODEM_SHA256_X64 = 'f44b70e519fc1485a36a52340652f59e1bdcb97cc1e0a12000f415eeb2c60019';
+export const EXPECTED_DMODEM_SHA256_X86 = '81c1038bec32d769265ab1c69912743f80d089ba20a660c1927400a55f460bb2';
 /** 兼容旧引用：x64 主负载的哈希（v2.1.1 常量名）。新代码用 expectedDmodemdSha256()。 */
 export const EXPECTED_DMODEM_SHA256 = EXPECTED_DMODEM_SHA256_X64;
 export function expectedDmodemdSha256(arch: string = process.arch): string {
@@ -1128,6 +1128,17 @@ export function buildReadme(c: DModemConfig): string {
     '• 早期媒体拨号串 07623453409-703 的 INVITE 被叫号码是 07623453409，3 个 DTMF 数字 7、0、3 依次发送，',
     '  不会再拼成 07623453409703。',
     '',
+    'v2.2.4 更新（修复 Windows 客户端 V.91 连接后反复重训练直至 NO CARRIER）',
+    '------------------------------------------------------------------',
+    '• 根因：Windows 客户端把两样会阻塞的事放进了 20 ms 采样主循环——实时状态文件（DMODEM_STATUS_FILE）',
+    '  每 500 ms 同步 fopen/fwrite/fclose 一次；扬声器监听每帧对阻塞 UDP 套接字 sendto 一次。',
+    '  文件被安全软件/面板读取拖住，或监听接收缓冲已满、面板没来得及收时，采样线程错过自己的 20 ms',
+    '  时钟（LATE_NS 重排），RTP 时间戳落后于真实时间；对端 200 ms 抖动缓冲被抽干后补静音，V.91 命中',
+    '  same >= MS(6) → retrain: no signal，重训练 INFO 落在静音窗口里解不出 → 10 s retrain timeout →',
+    '  NO CARRIER（报错前恰在 +5.74 s）。服务器用的上游构建没有这两处本地改动，所以从未出现。',
+    '• 修复：实时状态文件改由独立线程写入，采样循环只交接不含时间戳的快照；监听 UDP 套接字设为非阻塞，',
+    '  sendto 不可能再挡住音频线程。其余行为与 v2.2.3 相同。',
+    '',
     'v2.2.3 更新（修复按钮点不动：子控件消息必须交给控件自己的窗口过程）',
     '------------------------------------------------------------------',
     '• 修复 v2.2.1 起残留、v2.2.2 仍存在的“安装程序按钮点不动”：v2.2.1 为了让 Koffi 回调不重入，',
@@ -1307,6 +1318,21 @@ export function buildReadmeEn(c: DModemConfig): string {
     'System requirements: x64 builds need Windows Vista SP2 or later x64; the x86 build needs Windows XP SP2 or',
     'later x86 (also later 32-bit Windows). The probes fall back to PowerShell 2.0 compatible WMI / registry',
     'implementations on XP, Vista and 7. The x86 build refuses to run on 64-bit Windows under WOW64.',
+    '',
+    'v2.2.4 changes (V.91 retrain loop / NO CARRIER after connect on the Windows client)',
+    '------------------------------------------------------------------------------',
+    '• Root cause: the Windows client put two blocking operations into the 20 ms sampling loop -',
+    '  the live status file (DMODEM_STATUS_FILE) was rewritten with a synchronous fopen/fwrite/fclose',
+    '  every 500 ms, and the speaker monitor did a blocking UDP sendto for every frame. When a scanner',
+    '  or the panel holds the file up, or the monitor receive buffer is full, the sampling thread misses',
+    '  its own 20 ms clock (LATE_NS resync) and the RTP timestamps fall behind real time; the peer\'s',
+    '  200 ms jitter buffer runs dry and plays silence, V.91 sees same >= MS(6) -> retrain: no signal,',
+    '  the retrain INFO falls into the silence and is not decoded -> retrain timeout (10 s) -> NO CARRIER',
+    '  (the call always died about +5.74 s). The server runs the upstream build without these local',
+    '  changes, which is why it never showed the problem.',
+    '• Fixed: the live status file is now written by a thread of its own (the sampling loop only hands',
+    '  over the snapshot, no timestamp), and the monitor UDP socket is non-blocking so sendto can never',
+    '  hold up the audio thread. All other behaviour is the same as v2.2.3.',
     '',
     'v2.2.3 changes (real mouse clicks on controls work again)',
     '----------------------------------------------------------',

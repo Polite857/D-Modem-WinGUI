@@ -1,10 +1,10 @@
-# D-Modem-WinGUI installer / control panel (v2.2.3)
+# D-Modem-WinGUI installer / control panel (v2.2.4)
 
-This directory is the TypeScript source of **D-Modem-WinGUI v2.2.3**: the Windows setup wizard,
+This directory is the TypeScript source of **D-Modem-WinGUI v2.2.4**: the Windows setup wizard,
 control panel and launcher for the open-source D-Modem V.92 softmodem.
 
 - Repository overview: [README.md](../README.md) · [English](../README.en.md)
-- v2.2.3 UI fix and deep audit report: [01-UI漏洞修复与深度审查报告.md](../docs/v2.2.3/01-UI漏洞修复与深度审查报告.md)
+- v2.2.4 UI fix and deep audit report: [01-UI漏洞修复与深度审查报告.md](../docs/v2.2.4/01-UI漏洞修复与深度审查报告.md)
 - v2.2.0 implementation report: [02-代码实现报告.md](../docs/v2.2.0/02-代码实现报告.md)
 - Licence: AGPL-3.0-only — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 

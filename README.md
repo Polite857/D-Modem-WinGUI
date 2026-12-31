@@ -4,8 +4,8 @@
 
 **给开源的 V.92 软件调制解调器 D-Modem 装上 Windows 安装向导和控制面板。** 不用自己编译、不用敲命令行，装好、填上 SIP 账号、点“一键启动”就能用。
 
-> 最新版：**v2.2.3**（2026-12-30）· 支持 Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release 与安装包](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) · [60008 下载页](https://sip.newageos.top:60008/soft.html)
-> [English README](README.en.md) · [发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.zh-CN.md) · [English release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.en.md) · [从源码构建](docs/BUILDING.md)
+> 最新版：**v2.2.4**（2026-12-31）· 支持 Windows XP SP2+ x86 / Vista SP2+ x64 / 7 / 8 / 8.1 / 10 / 11 · [GitHub Release 与安装包](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.4) · [60008 下载页](https://sip.newageos.top:60008/soft.html)
+> [English README](README.en.md) · [发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.4.zh-CN.md) · [English release notes](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.4.en.md) · [从源码构建](docs/BUILDING.md)
 
 ## 这是什么？
 
@@ -50,11 +50,11 @@ D-Modem-WinGUI 安装向导 + 控制面板  ──启动──▶  dmodemd.exe
 
 | 文件 | 大小（字节） | SHA-256 | 适用系统 |
 |---|---:|---|---|
-| `D-Modem-Setup-x64.exe` | 102,091,264 | `582e1bd0cb9bc348cac619583f3b1f266a5dc197146da7c2f39c69bc80cc3fcf` | Windows Vista SP2+ x64（内置 Node Legacy v24.24.0） |
-| `D-Modem-Setup-x86.exe` | 102,002,688 | `54cfbb8f052a1d0d3c041397aad6da47a7b1c0bc6ff8166ba4d07b7cbd07ec13` | Windows XP SP2+ x86（内置 Node Legacy v24.24.0 与 32 位负载） |
-| `D-Modem-Setup-NoNode-x64.exe` | 7,799,808 | `2dd11ac55f1876083f4eb69391165138058837873df98db1bd2c46eacaed5ce7` | Windows Vista SP2+ x64，需本机已有 Node.js ≥ 20.12 |
+| `D-Modem-Setup-x64.exe` | 102,094,848 | `85b8f1c65e56c7f911c69efc4295c7cf38bff4b59abaa2a80a4efd1be892f201` | Windows Vista SP2+ x64（内置 Node Legacy v24.24.0） |
+| `D-Modem-Setup-x86.exe` | 102,006,784 | `ef6c247ed2acaa9b5177efeb6bd530851d6c97db04e4e6baaad1a59d38918f52` | Windows XP SP2+ x86（内置 Node Legacy v24.24.0 与 32 位负载） |
+| `D-Modem-Setup-NoNode-x64.exe` | 7,803,904 | `ea5255ce750ebff5771a224007c719164c72c38d66b11ff2f83e18d8be7defed` | Windows Vista SP2+ x64，需本机已有 Node.js ≥ 20.12 |
 
-下载地址：[GitHub Release v2.2.3](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.3) 或 [60008 下载页](https://sip.newageos.top:60008/soft.html)。
+下载地址：[GitHub Release v2.2.4](https://github.com/Polite857/D-Modem-WinGUI/releases/tag/v2.2.4) 或 [60008 下载页](https://sip.newageos.top:60008/soft.html)。
 
 1. 双击运行安装向导，右上角可切换中文 / English（默认按系统语言自动选择）。填入 SIP 用户名、密码、注册服务器和端口。
 2. 默认 DTE 模式是 **com2com 虚拟串口**：安装时会请求管理员权限，安装 com0com 驱动并自动绑定“标准 56000 bps 调制解调器”。不想要驱动也可以在向导里改选“本机 TCP”或已有 COM 口。
@@ -77,11 +77,12 @@ D-Modem-WinGUI 安装向导 + 控制面板  ──启动──▶  dmodemd.exe
 - 一个能用的 SIP 账号（不要在 `SIP_LOGIN` 里用主账号，建议单独的 SIP 分机）；下载与更新检查需要联网。
 - 默认 com2com 模式需要管理员权限（UAC）；不想装驱动可用 TCP / 现有 COM 口。
 
-## v2.2.3 更新亮点
+## v2.2.4 更新亮点
 
-- 修复 v2.2.1 起残留、v2.2.2 仍存在的“安装程序按钮点不动”：v2.2.1 把 `DispatchMessageW` 换成对全部消息直接调用本程序的 `windowProc`，按钮、编辑框等子控件的队列消息落入 `DefWindowProcW` 而不是控件自己的窗口过程，真实鼠标点击永远不产生 `BN_CLICKED`（v2.2.2 的烟测用 `BM_CLICK` 直接发消息，绕过了消息循环而假通过）。现在主窗口消息仍直接分派（保留捕获式拖动与非重入），其它 hwnd 的消息交回 `DispatchMessageW`。已用真实鼠标点击验证页面可切换、键盘输入与 Tab 焦点正常。
-- 其它修复：教程临时 BMP 加载后立即删除、日志尾部按 `readSync` 实际字节数解码、语言信号 `0` 不再误判英文、关闭系统代理开关时摘要显示“直连”、开发态 `--modem-worker` 自启动参数、koffi 缓存按内容哈希校验、worker 空锁窗口处理。
-- 保留 v2.2.2 / v2.2.1 / v2.2.0 全部功能。详见 [v2.2.3 发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.3.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- 修复 Windows 客户端 V.91 连接约 5.7 s 后反复重训练直至 `NO CARRIER`：客户端把实时状态文件（`DMODEM_STATUS_FILE`）的同步写入（每 500 ms 一次）和扬声器监听的阻塞 UDP 发送（每 20 ms 一帧）放进了 20 ms 采样主循环。文件 I/O 或监听接收缓冲被拖住时采样线程错过自己的 20 ms 时钟，RTP 时间戳落后，对端 200 ms 抖动缓冲被抽干后补静音；V.91 于是命中 `same >= MS(6)` → `retrain: no signal` → `retrain timeout` → `NO CARRIER`。
+- 修复：实时状态文件改由独立线程写入（采样循环只交接不含时间戳的快照）；扬声器监听 UDP 套接字设为非阻塞，`sendto` 不再能挡住音频线程。服务器使用的上游构建没有这两处本地改动，这就是服务器实例互拨一直正常、只有 Windows 客户端出问题的原因。
+- 重新构建 `payload/dmodemd.exe`（x64，4,281,856 B，`f44b70e519fc1485a36a52340652f59e1bdcb97cc1e0a12000f415eeb2c60019`）与 `payload/dmodemd-x86.exe`（3,944,448 B，`81c1038bec32d769265ab1c69912743f80d089ba20a660c1927400a55f460bb2`），并同步 `scripts/build.mjs`、`src/core.ts` 的期望哈希。
+- 保留 v2.2.3 / v2.2.2 / v2.2.1 / v2.2.0 全部功能。详见 [v2.2.4 发布说明](dmodem-ts-installer/docs/RELEASE-NOTES-v2.2.4.zh-CN.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 这个仓库里有什么？
 

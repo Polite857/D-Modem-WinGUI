@@ -1,0 +1,143 @@
+diff --git a/frontend/dmodemd/sip_modem.cpp b/frontend/dmodemd/sip_modem.cpp
+--- a/frontend/dmodemd/sip_modem.cpp
++++ b/frontend/dmodemd/sip_modem.cpp
+@@ -14,6 +14,9 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
+ 
+ #include <fcntl.h>
+ #include <sys/types.h>
+@@ -743,24 +746,73 @@
+ }
+ 
+ /*
+- *    Write the connection statistics for the control panel to the file
+- *    named by $DMODEM_STATUS_FILE.  These are the modem core's own live
+- *    figures (the ones dmodem_status() and ATI11 report): link state,
+- *    modem rates in bit/s and the modulation/protocol of the connection.
+- *    No file variable: nothing is written.  Called from report() in the
+- *    serve loop, at most every 500 ms and at once when a figure changes.
++ *    The connection statistics for the control panel, in the file named
++ *    by $DMODEM_STATUS_FILE: the modem core's own live figures (the ones
++ *    dmodem_status() and ATI11 report) - link state, rates in bit/s,
++ *    modulation, protocol, compression, fax.
++ *
++ *    The writer is a thread of its own.  report() runs in the serve loop
++ *    that feeds the modem a 20 ms frame at a time; a synchronous
++ *    fopen/fwrite/fclose there is time the frames do not have (on Windows
++ *    a scanner or the panel's own read of the file can hold it up), and a
++ *    late frame drains the far end's jitter buffer: V.91 takes the
++ *    silence for a lost carrier (dsp/v91.cpp, same >= MS(6)) and starts
++ *    a retrain.  The loop only hands the body over; this thread does the
++ *    I/O: at once when a figure changes, else every 500 ms.
+  */
++static std::mutex live_mu;
++static std::string live_body;
++static bool live_started;
++
++static void live_status_writer()
++{
++	std::string last;
++	std::chrono::steady_clock::time_point last_at{};
++
++	for (;;) {
++		std::string body;
++		{
++			std::lock_guard<std::mutex> lk(live_mu);
++			body = live_body;
++		}
++		auto now = std::chrono::steady_clock::now();
++		if (!body.empty() && (body != last ||
++		    now - last_at >= std::chrono::milliseconds(500))) {
++			last = body;
++			last_at = now;
++			const char *file = getenv("DMODEM_STATUS_FILE");
++			if (file && *file) {
++				const auto ms = std::chrono::duration_cast<
++					std::chrono::milliseconds>(
++					std::chrono::system_clock::now()
++					.time_since_epoch()).count();
++				char text[1100];
++				int n = snprintf(text, sizeof(text),
++					"{\"ts\":%lld,%s}\n",
++					static_cast<long long>(ms), body.c_str());
++				if (n > 0) {
++					size_t len = static_cast<size_t>(n) <
++						sizeof(text) ?
++						static_cast<size_t>(n) :
++						sizeof(text) - 1;
++					FILE *f = fopen(file, "wb");
++					if (f) {
++						fwrite(text, 1, len, f);
++						fclose(f);
++					}
++				}
++			}
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(25));
++	}
++}
++
+ static void write_live_status(const SipModem::Status &s,
+ 			      const dcore::Modem &m)
+ {
+ 	const char *file = getenv("DMODEM_STATUS_FILE");
+ 	if (!file || !*file)
+ 		return;
+-	/* the throttle compares the body WITHOUT the timestamp: with "ts" in
+-	   it the text changes on every call and the file is rewritten every
+-	   serve-loop turn (report() runs on each of them), not 500 ms */
+-	static std::chrono::steady_clock::time_point last{};
+-	static std::string last_body;
+ 	char body[1024];
+ 	const bool online = s.link == dcore::LinkState::Online;
+ 	snprintf(body, sizeof(body),
+@@ -774,25 +826,11 @@
+ 		 json_str(m.error_control_name()).c_str(),
+ 		 json_str(m.data_compression_name()).c_str(),
+ 		 m.mode() == MODEM_MODE_FAX ? "true" : "false");
+-	auto now = std::chrono::steady_clock::now();
+-	if (last_body == body &&
+-	    now - last < std::chrono::milliseconds(500))
+-		return;
+-	last = now;
+-	last_body = body;
+-	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+-		std::chrono::system_clock::now().time_since_epoch()).count();
+-	char text[1100];
+-	int n = snprintf(text, sizeof(text), "{\"ts\":%lld,%s}\n",
+-			 static_cast<long long>(ms), body);
+-	if (n <= 0)
+-		return;
+-	size_t len = static_cast<size_t>(n) < sizeof(text) ?
+-		static_cast<size_t>(n) : sizeof(text) - 1;
+-	FILE *f = fopen(file, "wb");
+-	if (f) {
+-		fwrite(text, 1, len, f);
+-		fclose(f);
++	std::lock_guard<std::mutex> lk(live_mu);
++	live_body = body;
++	if (!live_started) {
++		live_started = true;
++		std::thread(live_status_writer).detach();
+ 	}
+ }
+ 
+diff --git a/frontend/dmodemd/sip.cpp b/frontend/dmodemd/sip.cpp
+--- a/frontend/dmodemd/sip.cpp
++++ b/frontend/dmodemd/sip.cpp
+@@ -3538,6 +3538,10 @@
+ 			monitor_fd = dmd::socket_cloexec(AF_INET, SOCK_DGRAM,
+ 							 0);
+ 			if (monitor_fd >= 0) {
++				/* (the audio thread's sendto of a frame must
++				   never wait for the panel: a full socket
++				   buffer is a frame the modem can't miss) */
++				dmd::set_nonblocking(monitor_fd);
+ 				memset(&monitor_addr, 0,
+ 				       sizeof(monitor_addr));
+ 				monitor_addr.sin_family = AF_INET;
